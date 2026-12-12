@@ -67,6 +67,15 @@ def build_model(params: dict[str, Any]) -> Any:
     raise ValueError(f"Unknown model: {model_name}")
 
 
+def build_pipeline(params: dict[str, Any]) -> Pipeline:
+    return Pipeline(
+        [
+            ("preprocess", build_preprocessor(params)),
+            ("model", build_model(params)),
+        ]
+    )
+
+
 def log_to_mlflow(
     params: dict[str, Any],
     pipe: Pipeline,
@@ -141,12 +150,7 @@ def main() -> None:
     train_df = pd.read_csv(data_dir / "train.csv")
     val_df = pd.read_csv(data_dir / "val.csv")
 
-    pipe = Pipeline(
-        [
-            ("preprocess", build_preprocessor(params)),
-            ("model", build_model(params)),
-        ]
-    )
+    pipe = build_pipeline(params)
     pipe.fit(train_df[cols], train_df[TARGET])
 
     proba = pipe.predict_proba(val_df[cols])[:, 1]
