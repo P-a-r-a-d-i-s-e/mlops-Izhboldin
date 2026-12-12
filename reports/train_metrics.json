@@ -1,0 +1,7 @@
+{
+  "f1": 0.387521,
+  "model": "logreg",
+  "pr_auc": 0.519275,
+  "roc_auc": 0.808581,
+  "threshold": 0.5
+}
