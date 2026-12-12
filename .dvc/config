@@ -1,4 +1,7 @@
 [core]
-    remote = localremote
+    remote = minio
 ['remote "localremote"']
     url = D:/dvcstore
+['remote "minio"']
+    url = s3://mlops/churn
+    endpointurl = http://localhost:9000
