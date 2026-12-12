@@ -41,10 +41,12 @@ def main() -> None:
     train_df = pd.read_csv(data_dir / "train.csv")
     val_df = pd.read_csv(data_dir / "val.csv")
 
-    pipe = Pipeline([
-        ("preprocess", build_preprocessor(params)),
-        ("model", build_model(params)),
-    ])
+    pipe = Pipeline(
+        [
+            ("preprocess", build_preprocessor(params)),
+            ("model", build_model(params)),
+        ]
+    )
     pipe.fit(train_df[cols], train_df[TARGET])
 
     proba = pipe.predict_proba(val_df[cols])[:, 1]
@@ -67,6 +69,7 @@ def main() -> None:
     metrics_path.parent.mkdir(parents=True, exist_ok=True)
     with open(metrics_path, "w", encoding="utf-8") as f:
         json.dump(metrics, f, indent=2, sort_keys=True)
+        f.write("\n")
 
     log.info(
         "model=%s roc_auc=%.6f pr_auc=%.6f f1=%.6f",
