@@ -5,7 +5,7 @@ import sys
 
 import joblib
 import pandas as pd
-from sklearn.metrics import average_precision_score, f1_score, roc_auc_score
+from sklearn.metrics import average_precision_score, f1_score, roc_auc_score, roc_curve
 
 from src.config import TARGET, feature_columns, load_params, resolve
 from src.logging_setup import setup_logging
@@ -40,6 +40,17 @@ def main() -> None:
     metrics_path.parent.mkdir(parents=True, exist_ok=True)
     with open(metrics_path, "w", encoding="utf-8") as f:
         json.dump(metrics, f, indent=2, sort_keys=True)
+        f.write("\n")
+
+    fpr, tpr, _ = roc_curve(y_test, proba)
+    step = max(1, len(fpr) // 200)
+    points = [
+        {"fpr": round(float(a), 6), "tpr": round(float(b), 6)}
+        for a, b in zip(fpr[::step], tpr[::step], strict=True)
+    ]
+    roc_path = resolve("reports/roc.json")
+    with open(roc_path, "w", encoding="utf-8") as f:
+        json.dump(points, f, indent=2)
         f.write("\n")
 
     log.info(
