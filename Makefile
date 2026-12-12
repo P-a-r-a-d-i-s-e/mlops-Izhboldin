@@ -1,6 +1,6 @@
 # Будет расти по ходу курса. Правило: команду, которую приходится
 # вспоминать по истории терминала, оформляем целью здесь.
-.PHONY: help install check data prepare train eval test lint pipeline
+.PHONY: help install check data prepare train eval test lint pipeline leaderboard
 
 PY := python
 
@@ -28,6 +28,9 @@ eval:            ## Проверить модель на тесте и прим�
 
 pipeline:        ## Воспроизвести пайплайн
 	dvc repro
+
+leaderboard:     ## Собрать таблицу лидеров из MLflow
+	$(PY) scripts/leaderboard.py
 
 test:            ## Прогнать тесты
 	pytest
