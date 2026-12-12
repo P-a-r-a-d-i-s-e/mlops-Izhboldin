@@ -9,7 +9,12 @@ import mlflow
 from mlflow.tracking import MlflowClient
 
 
-def get_champion_run_id(client: MlflowClient, model_name: str) -> str | None:
+def get_champion_run_id(client: MlflowClient, model_name: str, alias: str = "champion") -> str | None:
+    try:
+        mv = client.get_model_version_by_alias(model_name, alias)
+        return mv.run_id
+    except Exception:
+        pass
     try:
         versions = client.search_model_versions(f"name='{model_name}'")
     except Exception:
@@ -43,11 +48,12 @@ def main() -> None:
 
     params = load_params()
     cfg = params["mlflow"]
+    alias = params.get("service", {}).get("model_alias", "champion")
     tracking_uri = os.getenv("MLFLOW_TRACKING_URI", cfg["tracking_uri"])
     mlflow.set_tracking_uri(tracking_uri)
 
     client = MlflowClient(tracking_uri=tracking_uri)
-    champion_run_id = get_champion_run_id(client, cfg["registered_model_name"])
+    champion_run_id = get_champion_run_id(client, cfg["registered_model_name"], alias)
 
     runs = mlflow.search_runs(
         experiment_names=[cfg["experiment_name"]],

@@ -50,3 +50,11 @@ mlflow:
   tracking_uri: http://localhost:5000
   experiment_name: churn
   registered_model_name: churn-classifier
+
+service:
+  model_stage: Production
+  model_alias: champion
+  model_path: models/model.joblib
+
+promote:
+  min_delta: 0.005

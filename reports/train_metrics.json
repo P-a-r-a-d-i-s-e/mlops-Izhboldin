@@ -1,7 +1,7 @@
 {
-  "f1": 0.519174,
-  "model": "gradient_boosting",
-  "pr_auc": 0.487405,
-  "roc_auc": 0.793442,
+  "f1": 0.533589,
+  "model": "logreg",
+  "pr_auc": 0.520345,
+  "roc_auc": 0.808787,
   "threshold": 0.245
 }
