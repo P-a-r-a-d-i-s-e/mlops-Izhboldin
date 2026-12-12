@@ -1,0 +1,167 @@
+schema: '2.0'
+stages:
+  generate:
+    cmd: python -m src.data.generate
+    deps:
+    - path: src/data/generate.py
+      hash: md5
+      md5: 035ff19fdf3f20cb9e5b2f3949b001de
+      size: 5281
+    params:
+      params.yaml:
+        data.n_samples: 20000
+        seed: 42
+    outs:
+    - path: data/raw/churn.csv
+      hash: md5
+      md5: 801a977d67cda67d46a55b1599c90085
+      size: 1428864
+  prepare:
+    cmd: python -m src.data.prepare
+    deps:
+    - path: data/raw/churn.csv
+      hash: md5
+      md5: 801a977d67cda67d46a55b1599c90085
+      size: 1428864
+    - path: src/data/prepare.py
+      hash: md5
+      md5: 34101795241a59773348b7af63193c19
+      size: 1644
+    params:
+      params.yaml:
+        data.test_size: 0.2
+        data.val_size: 0.1
+        seed: 42
+    outs:
+    - path: data/processed/test.csv
+      hash: md5
+      md5: 05392d8fae003bade85b508bec83b984
+      size: 286734
+    - path: data/processed/train.csv
+      hash: md5
+      md5: b349f65924c7fc4375da66066ad053b0
+      size: 1001188
+    - path: data/processed/val.csv
+      hash: md5
+      md5: 69d9c2ecac70364f8c6f2ea9a980f74a
+      size: 143026
+  validate:
+    cmd: python -m src.data.validate
+    deps:
+    - path: data/processed/train.csv
+      hash: md5
+      md5: b349f65924c7fc4375da66066ad053b0
+      size: 1001188
+    - path: src/data/validate.py
+      hash: md5
+      md5: 1fca3914774b1e11b8b0d6f4408fe5fe
+      size: 1953
+    params:
+      params.yaml:
+        validate:
+          min_rows: 5000
+          max_missing_share: 0.05
+          target_rate:
+          - 0.05
+          - 0.6
+    outs:
+    - path: reports/validation.json
+      hash: md5
+      md5: daf5b38e4b35d466cd11a0cd8aba4a4b
+      size: 266
+  train:
+    cmd: python -m src.train
+    deps:
+    - path: data/processed/train.csv
+      hash: md5
+      md5: b349f65924c7fc4375da66066ad053b0
+      size: 1001188
+    - path: data/processed/val.csv
+      hash: md5
+      md5: 69d9c2ecac70364f8c6f2ea9a980f74a
+      size: 143026
+    - path: reports/validation.json
+      hash: md5
+      md5: daf5b38e4b35d466cd11a0cd8aba4a4b
+      size: 266
+    - path: src/features.py
+      hash: md5
+      md5: d83e4f8f4c971f5cdcd817edad0b8ed5
+      size: 1021
+    - path: src/train.py
+      hash: md5
+      md5: ddbd023e7a3169fb2ca527c91a50cd7e
+      size: 3661
+    params:
+      params.yaml:
+        evaluate.threshold: 0.5
+        features:
+          numeric:
+          - tenure_months
+          - monthly_charges
+          - total_charges
+          - num_support_calls
+          - avg_monthly_gb
+          categorical:
+          - contract_type
+          - internet_service
+          - payment_method
+          binary:
+          - has_tech_support
+          - is_senior
+        seed: 42
+        train:
+          model: logreg
+          logreg:
+            C: 1.0
+            max_iter: 1000
+          random_forest:
+            n_estimators: 300
+            max_depth: 12
+            min_samples_leaf: 5
+          gradient_boosting:
+            n_estimators: 200
+            learning_rate: 0.05
+            max_depth: 3
+    outs:
+    - path: models/model.joblib
+      hash: md5
+      md5: 132fab00665b9f2d9ae1dfda25c1b369
+      size: 5739
+    - path: models/model_meta.json
+      hash: md5
+      md5: b78410c27baeb5d812cd05f442893048
+      size: 555
+    - path: reports/train_metrics.json
+      hash: md5
+      md5: 22c92c1581811c4b0a1fe295de4c9806
+      size: 114
+  evaluate:
+    cmd: python -m src.evaluate
+    deps:
+    - path: data/processed/test.csv
+      hash: md5
+      md5: 05392d8fae003bade85b508bec83b984
+      size: 286734
+    - path: models/model.joblib
+      hash: md5
+      md5: 132fab00665b9f2d9ae1dfda25c1b369
+      size: 5739
+    - path: src/evaluate.py
+      hash: md5
+      md5: 4cbe496648538c7bdfb97bad48abc772
+      size: 2151
+    params:
+      params.yaml:
+        evaluate:
+          threshold: 0.5
+          min_roc_auc: 0.75
+    outs:
+    - path: reports/eval_metrics.json
+      hash: md5
+      md5: c4787dfbdf0d1437d90317808fda763c
+      size: 114
+    - path: reports/roc.json
+      hash: md5
+      md5: 81f27dfb734f0341f8c9e0cf21875b0e
+      size: 11079

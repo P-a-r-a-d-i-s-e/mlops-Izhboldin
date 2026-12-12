@@ -7,6 +7,11 @@ data:
   test_size: 0.2
   val_size: 0.1
 
+validate:
+  min_rows: 5000
+  max_missing_share: 0.05
+  target_rate: [0.05, 0.60]
+
 features:
   numeric:
     - tenure_months

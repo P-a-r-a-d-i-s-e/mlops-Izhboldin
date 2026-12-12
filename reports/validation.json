@@ -1,0 +1,13 @@
+{
+  "checks": {
+    "max_missing_share": true,
+    "min_rows": true,
+    "no_duplicate_customer_id": true,
+    "target_rate": true,
+    "tenure_range": true
+  },
+  "max_missing_share": 0.0,
+  "passed": true,
+  "rows": 14000,
+  "target_rate": 0.205857
+}
