@@ -1,9 +1,13 @@
 from __future__ import annotations
 
 import json
+import platform
+import random
+import subprocess
 from typing import Any
 
 import joblib
+import numpy as np
 import pandas as pd
 from sklearn.ensemble import GradientBoostingClassifier, RandomForestClassifier
 from sklearn.linear_model import LogisticRegression
@@ -15,6 +19,19 @@ from src.features import build_preprocessor
 from src.logging_setup import setup_logging
 
 log = setup_logging()
+
+
+def git_sha() -> str:
+    try:
+        out = subprocess.run(
+            ["git", "rev-parse", "--short", "HEAD"],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        return out.stdout.strip()
+    except Exception:
+        return "unknown"
 
 
 def build_model(params: dict[str, Any]) -> Any:
@@ -34,9 +51,14 @@ def build_model(params: dict[str, Any]) -> Any:
 
 def main() -> None:
     params = load_params()
+    seed = int(params["seed"])
+    random.seed(seed)
+    np.random.seed(seed)
+
     data_dir = resolve(params["data"]["processed_dir"])
     cols = feature_columns(params)
-    threshold = float(params["train"]["threshold"])
+    model_name = params["train"]["model"]
+    threshold = float(params["evaluate"]["threshold"])
 
     train_df = pd.read_csv(data_dir / "train.csv")
     val_df = pd.read_csv(data_dir / "val.csv")
@@ -54,7 +76,7 @@ def main() -> None:
     y_val = val_df[TARGET]
 
     metrics = {
-        "model": params["train"]["model"],
+        "model": model_name,
         "threshold": threshold,
         "roc_auc": round(float(roc_auc_score(y_val, proba)), 6),
         "pr_auc": round(float(average_precision_score(y_val, proba)), 6),
@@ -64,6 +86,20 @@ def main() -> None:
     model_path = resolve("models/model.joblib")
     model_path.parent.mkdir(parents=True, exist_ok=True)
     joblib.dump(pipe, model_path)
+
+    meta = {
+        "model": model_name,
+        "model_params": params["train"].get(model_name, {}),
+        "git_sha": git_sha(),
+        "python_version": platform.python_version(),
+        "features": cols,
+        "seed": seed,
+        "metrics": metrics,
+    }
+    meta_path = resolve("models/model_meta.json")
+    with open(meta_path, "w", encoding="utf-8") as f:
+        json.dump(meta, f, indent=2, sort_keys=True)
+        f.write("\n")
 
     metrics_path = resolve("reports/train_metrics.json")
     metrics_path.parent.mkdir(parents=True, exist_ok=True)
