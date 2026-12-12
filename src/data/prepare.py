@@ -14,8 +14,7 @@ def clean(df: pd.DataFrame) -> pd.DataFrame:
     missing_total = result["total_charges"].isna()
     if missing_total.any():
         result.loc[missing_total, "total_charges"] = (
-            result.loc[missing_total, "monthly_charges"]
-            * result.loc[missing_total, "tenure_months"]
+            result.loc[missing_total, "monthly_charges"] * result.loc[missing_total, "tenure_months"]
         )
     return result
 
