@@ -21,16 +21,20 @@ jobs:
           python -m pip install -U pip
           pip install -r requirements.txt -r requirements-dev.txt
 
+      - name: Форматирование
+        run: ruff format --check src tests scripts
+
       - name: Линтер
-        run: ruff check src tests
+        run: ruff check src tests scripts
 
       - name: Тесты
         run: pytest --cov=src --cov-report=term-missing
 
   pipeline:
-    # Отдельный job: воспроизведение пайплайна дольше тестов, и падать
-    # оно должно отдельно — тогда по красному чек-боксу сразу понятно, что сломалось.
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: write
     steps:
       - uses: actions/checkout@v5
 
@@ -39,11 +43,17 @@ jobs:
           python-version: "3.11"
           cache: pip
 
-      - run: pip install -r requirements.txt
+      - name: Установить зависимости
+        run: pip install -r requirements.txt
+
+      - name: Загрузить базовые метрики main
+        if: github.event_name == 'pull_request'
+        continue-on-error: true
+        run: |
+          git fetch origin "${{ github.base_ref }}" --depth=1
+          git show "origin/${{ github.base_ref }}:reports/eval_metrics.json" > /tmp/base_metrics.json
 
       - name: Воспроизвести пайплайн
-        # На маленькой выборке: в CI нужна проверка, что пайплайн жив,
-        # а не полное обучение на 20k строк.
         run: |
           python -m src.data.generate --n 4000
           python -m src.data.prepare
@@ -56,3 +66,45 @@ jobs:
         with:
           name: metrics
           path: reports/
+
+      - name: Опубликовать метрики в PR
+        if: always() && github.event_name == 'pull_request'
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const fs = require('fs');
+            if (!fs.existsSync('reports/eval_metrics.json')) {
+              return;
+            }
+            const raw = JSON.parse(fs.readFileSync('reports/eval_metrics.json', 'utf8'));
+            const m = raw.metrics || raw;
+            let base = null;
+            if (fs.existsSync('/tmp/base_metrics.json')) {
+              try {
+                const rawBase = JSON.parse(fs.readFileSync('/tmp/base_metrics.json', 'utf8'));
+                base = rawBase.metrics || rawBase;
+              } catch (e) {}
+            }
+            const fmtDelta = (k) => {
+              if (!base || typeof base[k] !== 'number') return '—';
+              const d = m[k] - base[k];
+              return `${d >= 0 ? '+' : ''}${d.toFixed(4)}`;
+            };
+            const gateOk = m.roc_auc >= m.min_roc_auc;
+            const body = [
+              '## Метрики этого PR',
+              '',
+              '| Метрика | Значение | Дельта к main |',
+              '|---|---|---|',
+              `| ROC-AUC | ${m.roc_auc.toFixed(4)} | ${fmtDelta('roc_auc')} |`,
+              `| PR-AUC | ${m.pr_auc.toFixed(4)} | ${fmtDelta('pr_auc')} |`,
+              `| F1 | ${m.f1.toFixed(4)} | ${fmtDelta('f1')} |`,
+              '',
+              `Quality gate (\`min_roc_auc=${m.min_roc_auc}\`): **${gateOk ? 'PASS' : 'FAIL'}**`,
+            ].join('\n');
+            await github.rest.issues.createComment({
+              issue_number: context.issue.number,
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              body,
+            });
