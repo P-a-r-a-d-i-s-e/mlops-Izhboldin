@@ -36,4 +36,5 @@ test:            ## Прогнать тесты
 	pytest
 
 lint:            ## Проверить стиль
-	ruff check src tests
+	ruff format --check src tests scripts
+	ruff check src tests scripts

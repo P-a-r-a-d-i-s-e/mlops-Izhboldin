@@ -1,5 +1,7 @@
 # Churn MLOps
 
+[![CI](https://github.com/P-a-r-a-d-i-s-e/mlops-Izhboldin/actions/workflows/ci.yml/badge.svg)](https://github.com/P-a-r-a-d-i-s-e/mlops-Izhboldin/actions/workflows/ci.yml)
+
 Сервис и воспроизводимый ML-пайплайн для предсказания оттока клиентов телеком-оператора (бинарная классификация).
 
 ## Задача
@@ -16,6 +18,7 @@
 - Воспроизводимый DVC-пайплайн (`dvc.yaml`, `dvc.lock`): стадии `generate -> prepare -> validate -> train -> evaluate`.
 - Автогенерация таблицы лидеров из MLflow (`scripts/leaderboard.py`, `reports/LEADERBOARD.md`) и управление версиями в Model Registry (`src/service/model_loader.py`, `scripts/promote.py`, `docs/model-promotion.md`).
 - Автоматическое тестирование ML-пайплайна (`tests/`): проверки схемы и воспроизводимости данных, препроцессинга, поведенческих свойств, метаморфных инвариантов и скорости инференса (`pytest`).
+- Автоматический CI на GitHub Actions (`.github/workflows/ci.yml`): параллельные job `quality` (формат, линтер, `pytest` с покрытием) и `pipeline` (воспроизведение на `--n 4000`, quality gate, публикация отчёта и комментария с метриками и дельтой в PR).
 - Защита репозитория: `.gitignore`, `.env.example`, `pre-commit` (`ruff`, проверка YAML и больших файлов).
 
 ## Выбор модели
@@ -108,6 +111,26 @@ pytest --cov=src --cov-report=term-missing
 - **CLI-обёртки (`main()`, `if __name__ == "__main__"`) и `src/smoke_check.py`**: содержательная логика вынесена в чистые функции (`clean`, `CHECKS`, `build_preprocessor`, `build_pipeline`) и уже протестирована, а сами CLI-скрипты и файловый ввод/вывод проверяются прогоном `dvc repro` в пайплайне.
 - **Сетевая и графическая обвязка (`log_to_mlflow`, `matplotlib`-графики, клиентские вызовы `ModelHolder` к MLflow Registry)**: стопроцентное покрытие через моки проверяет только сами моки и делает тесты хрупкими; реальное взаимодействие надёжнее проверять интеграционными тестами против поднятого сервиса.
 - **Защитные ветки для сбоев окружения (`git_sha()`, `data_md5()` `except`-ветки)**: тривиальные фолбэки, тестирование которых ради процента не снижает риск реальных ошибок.
+
+## Непрерывная интеграция (CI)
+
+Workflow `.github/workflows/ci.yml` запускается на каждый `pull_request` и `push` в `main` в двух параллельных job:
+
+- `quality`: `ruff format --check src tests scripts`, `ruff check src tests scripts` и `pytest --cov=src --cov-report=term-missing`.
+- `pipeline`: воспроизводит пайплайн на чистом раннере (`generate --n 4000 -> prepare -> train --no-mlflow -> evaluate`), применяет quality gate `min_roc_auc`, сохраняет папку `reports/` в артефакт `metrics` и для PR оставляет комментарий с таблицей метрик и дельтой к `main`.
+
+### Кэширование зависимостей в CI
+
+В обоих job включён `cache: pip` в `actions/setup-python@v6` (ключ кэша привязан к `requirements*.txt`):
+
+- Первый прогон (холодный кэш, `pip install`): `1m 1с`.
+- Повторный прогон (тёплый кэш): `51с`.
+
+### Почему проверка `pytest` в CI полезнее, чем в `pre-commit`
+
+1. **Чистая среда вместо «у меня работает»:** `pre-commit` выполняется в локальном окружении разработчика, где уже лежат сгенерированные данные, вручную доставленные пакеты и неотслеженные файлы. CI каждый раз стартует на чистом `ubuntu-latest` и мгновенно выявляет забытые зависимости, отсутствующие `__init__.py` или тесты, случайно опирающиеся на локальный `data/raw/churn.csv`.
+2. **Нельзя обойти перед мержем:** локальный хук может быть не установлен (`pre-commit install` забыли после клона) или пропущен через `--no-verify`. При включённой защите ветки `main` красный статус `quality` в CI физически блокирует мерж.
+3. **Скорость коммитов:** в `pre-commit` оставляют быстрые проверки стиля (1–2 с), чтобы не тормозить локальную работу, а полный `pytest` и воспроизведение пайплайна выносят в параллельные CI-job.
 
 ## Правила проекта
 
