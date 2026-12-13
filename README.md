@@ -18,8 +18,9 @@
 - Воспроизводимый DVC-пайплайн (`dvc.yaml`, `dvc.lock`): стадии `generate -> prepare -> validate -> train -> evaluate`.
 - Автогенерация таблицы лидеров из MLflow (`scripts/leaderboard.py`, `reports/LEADERBOARD.md`) и управление версиями в Model Registry (`src/service/model_loader.py`, `scripts/promote.py`, `docs/model-promotion.md`).
 - Автоматическое тестирование ML-пайплайна и API (`tests/`): проверки схемы и воспроизводимости данных, препроцессинга, поведенческих свойств, метаморфных инвариантов, скорости инференса и контракта FastAPI (`pytest`).
-- Автоматический CI на GitHub Actions (`.github/workflows/ci.yml`): параллельные job `quality` (формат, линтер, `pytest` с покрытием) и `pipeline` (воспроизведение на `--n 4000`, quality gate, публикация отчёта и комментария с метриками и дельтой в PR).
+- Автоматический CI на GitHub Actions (`.github/workflows/ci.yml`): параллельные job `quality` (формат, линтер, `pytest` с покрытием), `pipeline` (воспроизведение на `--n 4000`, quality gate, публикация отчёта и комментария с метриками и дельтой в PR) и `docker` (сборка образа и проверка `whoami == appuser`).
 - Инференс-сервис на FastAPI (`src/service/app.py`, `src/service/schemas.py`): загрузка модели в `lifespan`, `/health`, `/ready`, `/predict`, `/predict/batch`, `/explain`, `/reload`, строгая Pydantic-валидация и сквозной `X-Request-ID`.
+- Контейнеризация (`docker/Dockerfile`, `.dockerignore`, `docker/requirements-service.txt`): multi-stage сборка на базе `python:3.11-slim@sha256:...`, запуск от `appuser`, `HEALTHCHECK` и разделение runtime-зависимостей от библиотек обучения.
 - Защита репозитория: `.gitignore`, `.env.example`, `pre-commit` (`ruff`, проверка YAML и больших файлов).
 
 ## Выбор модели
@@ -191,6 +192,50 @@ make serve
 - `1` запрос `POST /predict/batch` на `100` записей: **`0.012 с`** (ускорение в **77 раз**).
 
 Разница объясняется тем, что при одиночных вызовах накладные расходы (HTTP-заголовки, сериализация JSON, валидация Pydantic, создание `pandas.DataFrame` и вызов `scikit-learn`) платятся 100 раз, а в `/predict/batch` `ColumnTransformer` и линейная модель обрабатывают весь батч за один векторизованный проход по матрице.
+
+## Контейнеризация (Docker)
+
+Multi-stage сборка (`docker/Dockerfile`) собирает колёса в стадии `builder` с `build-essential` и копирует только установленные пакеты и код сервиса в минимальный `runtime`-образ на базе `python:3.11-slim`:
+
+```bash
+make docker-build
+make docker-run
+docker run --rm churn-service:local whoami   # appuser
+```
+
+Ключевые решения:
+
+- `.dockerignore` исключает `.git`, `.venv`, `data/`, `tests/`, `reports/`, `mlruns/`, кэши — размер контекста сборки уменьшен до **54.6 КБ** (при пороге < 5 МБ).
+- `docker/requirements-service.txt` содержит только runtime-пакеты инференса без `mlflow`, `dvc`, `prefect`, `evidently` и `pytest`, что снижает размер образа и поверхность атаки.
+- Процесс запускается от непривилегированного пользователя `appuser` (`uid 10001`), а `HEALTHCHECK` опрашивает `/health` и проверяет флаг `model_loaded`.
+- **Порядок слоёв:** `COPY docker/requirements-service.txt` и `pip install` идут до `COPY src/`, поэтому правка кода сервиса пересобирает только верхние лёгкие слои за пару секунд без переустановки зависимостей.
+- **Модель в образе против тома:** `COPY models/` делает образ самодостаточным (удобно для релизов и CD), а `-v $(CURDIR)/models:/app/models:ro` позволяет подменять `models/model.joblib` без пересборки (удобно при разработке и локальном стенде).
+
+### Воспроизводимость базового образа (digest)
+
+Базовый образ зафиксирован по точному SHA-256 дайджесту `python:3.11-slim@sha256:7032841967d07aa3353905945dc186901c89b6b319c61425f4439f677a4a8a34` вместо плавающего тега `python:3.11-slim`.
+
+**Размен:** сборка остаётся бит-в-бит воспроизводимой во времени (тег `3.11-slim` не уедет незаметно на новый патч Debian/Python), но автоматические патчи безопасности базового образа больше не приезжают сами — digest нужно периодически обновлять вручную или через бота вроде Dependabot.
+
+### Оптимизация размера и разбор слоёв (`docker history`)
+
+| Этап оптимизации | Что убрано | Результат / размер |
+|---|---|---|
+| Без `.dockerignore` и `python:3.11` | Полный образ Debian + весь репозиторий (`.venv`, `.git`, `data/`) | > 1.2 ГБ (контекст сотни МБ) |
+| Добавлен `.dockerignore` | Исключены `.venv`, `.git`, `data/`, `mlruns/`, `tests/` | контекст **54.6 КБ** |
+| Базовый образ `python:3.11-slim` | Убраны лишние системные утилиты и заголовочные файлы | базовый слой ~130 МБ |
+| Multi-stage (`builder` -> `runtime`) | Компилятор `build-essential` остаётся в стадии сборки | минус ~250–300 МБ в финальном образе |
+| Отдельный `requirements-service.txt` | Убраны `mlflow`, `dvc`, `prefect`, `evidently`, `pytest` | итоговый образ: **165 МБ** (в сжатом виде по `docker images`, < 500 МБ) |
+
+Разбор `docker history churn-service:local`: самый тяжёлый пользовательский слой — `COPY --from=builder /install /usr/local` (научные пакеты `scipy`, `numpy`, `pandas`, `scikit-learn` с нативными библиотеками), второй по объёму — базовый слой `python:3.11-slim`.
+
+### Проверка уязвимостей образа
+
+Сканирование `aquasec/trivy image --severity HIGH,CRITICAL churn-service:local`:
+
+- **`CRITICAL`: 0**, **`HIGH`: 58** (56 в системных пакетах базового образа Debian 13.8 + 2 в `setuptools/_vendor`: `jaraco.context 5.3.0` (`CVE-2026-23949`) и `wheel 0.45.1` (`CVE-2026-24049`)).
+- Во всех прикладных Python-пакетах сервиса (`fastapi`, `uvicorn`, `pydantic`, `numpy`, `pandas`, `scikit-learn`, `scipy`, `joblib`, `httpx`, `prometheus-client`) найдено **0 уязвимостей**.
+- **Разбор и реакция:** системные CVE в `util-linux` (`mount`/`login`/`bsdutils`), `systemd-homed`, `sqlite3`, `perl-Archive-Tar` и `openssl` (QUIC) не применимы к инференс-сервису (процесс работает от непривилегированного `appuser` без монтирования ФС, SQLite FTS5, распаковки tar и QUIC); `setuptools` не вызывается в рантайме. Доступные фиксы Debian (`libc6`, `libssl3t64`, `libzstd1`) будут подхвачены при плановом обновлении pinned SHA-256 дайджеста `python:3.11-slim`.
 
 ## Правила проекта
 
