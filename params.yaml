@@ -43,7 +43,7 @@ train:
 
 evaluate:
   threshold: 0.245
-  min_roc_auc: 0.75
+  min_roc_auc: 0.99
 
 mlflow:
   enabled: true
