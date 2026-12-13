@@ -1,8 +1,9 @@
 # Будет расти по ходу курса. Правило: команду, которую приходится
 # вспоминать по истории терминала, оформляем целью здесь.
-.PHONY: help install check data prepare train eval test lint pipeline leaderboard serve docker-build docker-run
+.PHONY: help install check data prepare train eval test lint pipeline leaderboard serve docker-build docker-run up down
 
 PY := python
+COMPOSE := docker compose -f docker/docker-compose.yml $(if $(wildcard .env),--env-file .env)
 
 help:            ## Показать список команд
 	@grep -E '^[a-zA-Z_-]+:.*?## .*$$' $(MAKEFILE_LIST) | awk 'BEGIN {FS=":.*?## "}; {printf "  \033[36m%-10s\033[0m %s\n", $$1, $$2}'
@@ -47,3 +48,9 @@ docker-build:    ## Собрать Docker-образ сервиса
 
 docker-run:      ## Запустить контейнер с сервисом
 	docker run --rm -p 8000:8000 -v $(CURDIR)/models:/app/models:ro churn-service:local
+
+up:              ## Поднять стенд docker-compose
+	$(COMPOSE) up -d --build
+
+down:            ## Погасить стенд docker-compose
+	$(COMPOSE) down

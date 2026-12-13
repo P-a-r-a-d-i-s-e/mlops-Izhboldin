@@ -21,6 +21,7 @@
 - Автоматический CI на GitHub Actions (`.github/workflows/ci.yml`): параллельные job `quality` (формат, линтер, `pytest` с покрытием), `pipeline` (воспроизведение на `--n 4000`, quality gate, публикация отчёта и комментария с метриками и дельтой в PR) и `docker` (сборка образа и проверка `whoami == appuser`).
 - Инференс-сервис на FastAPI (`src/service/app.py`, `src/service/schemas.py`): загрузка модели в `lifespan`, `/health`, `/ready`, `/predict`, `/predict/batch`, `/explain`, `/reload`, строгая Pydantic-валидация и сквозной `X-Request-ID`.
 - Контейнеризация (`docker/Dockerfile`, `.dockerignore`, `docker/requirements-service.txt`): multi-stage сборка на базе `python:3.11-slim@sha256:...`, запуск от `appuser`, `HEALTHCHECK` и разделение runtime-зависимостей от библиотек обучения.
+- Локальный прод-стенд (`docker/docker-compose.yml`, `docker/Dockerfile.mlflow`): `api` + `mlflow` + `postgres` + `minio` + авто-инициализация бакета `minio-init`, healthchecks, лимиты памяти и вынос секретов в `.env`.
 - Защита репозитория: `.gitignore`, `.env.example`, `pre-commit` (`ruff`, проверка YAML и больших файлов).
 
 ## Выбор модели
@@ -99,13 +100,13 @@ pytest --cov=src --cov-report=term-missing
 
 ## Тестирование и покрытие
 
-Набор из 38 тестов (`tests/test_smoke.py`, `tests/test_data.py`, `tests/test_features.py`, `tests/test_model.py`, `tests/test_api.py`) проверяет:
+Набор из 41 теста (`tests/test_smoke.py`, `tests/test_data.py`, `tests/test_features.py`, `tests/test_model.py`, `tests/test_api.py`, `tests/test_model_loader.py`) проверяет:
 
 - целостность схемы, диапазоны признаков, отсутствие дубликатов `customer_id`, заполнение `total_charges`, детерминированность генерации и стратифицированного разбиения, валидаторы `CHECKS`;
 - устойчивость препроцессинга к неизвестным категориям, перестановке колонок, одной строке с пропусками и отсутствие утечки `churn` и `customer_id` в признаки;
 - поведенческие свойства модели (рост обращений в поддержку повышает риск оттока; более длинный контракт и больший стаж `tenure_months` снижают риск оттока), порог качества `ROC-AUC > 0.70`, детерминизм переобучения и независимость предсказания от соседей по батчу;
 - два метаморфных теста (дублирование строки и добавление лишней неизвестной колонки не меняют ответ) и тест производительности инференса (`1000` строк быстрее `1.0` с, маркер `@pytest.mark.slow`);
-- контракт FastAPI через `TestClient`: `/health`, `/ready`, `/predict`, `/predict/batch`, `/explain`, `/reload`, коды `422` и `503`, а также передачу и логирование `X-Request-ID`.
+- контракт FastAPI через `TestClient`: `/health`, `/ready`, `/predict`, `/predict/batch`, `/explain`, `/reload`, коды `422` и `503`, передачу `X-Request-ID`, а также загрузчик моделей (`ModelHolder`) по HTTP REST и проверку сигнатуры.
 
 Текущее покрытие кода по `pytest --cov=src --cov-report=term-missing` составляет **54 %** (`src/features.py` — 100 %, `src/logging_setup.py` — 100 %, `src/config.py` — 100 %, `src/service/schemas.py` — 100 %, `src/service/app.py` — 91 %).
 
@@ -236,6 +237,42 @@ docker run --rm churn-service:local whoami   # appuser
 - **`CRITICAL`: 0**, **`HIGH`: 58** (56 в системных пакетах базового образа Debian 13.8 + 2 в `setuptools/_vendor`: `jaraco.context 5.3.0` (`CVE-2026-23949`) и `wheel 0.45.1` (`CVE-2026-24049`)).
 - Во всех прикладных Python-пакетах сервиса (`fastapi`, `uvicorn`, `pydantic`, `numpy`, `pandas`, `scikit-learn`, `scipy`, `joblib`, `httpx`, `prometheus-client`) найдено **0 уязвимостей**.
 - **Разбор и реакция:** системные CVE в `util-linux` (`mount`/`login`/`bsdutils`), `systemd-homed`, `sqlite3`, `perl-Archive-Tar` и `openssl` (QUIC) не применимы к инференс-сервису (процесс работает от непривилегированного `appuser` без монтирования ФС, SQLite FTS5, распаковки tar и QUIC); `setuptools` не вызывается в рантайме. Доступные фиксы Debian (`libc6`, `libssl3t64`, `libzstd1`) будут подхвачены при плановом обновлении pinned SHA-256 дайджеста `python:3.11-slim`.
+
+## Локальный стенд (Docker Compose)
+
+Полный стек сервисов описывается в `docker/docker-compose.yml` и поднимается с чистого клона одной командой:
+
+```bash
+make up          # docker compose -f docker/docker-compose.yml up -d --build
+make down        # остановка контейнеров (тома pgdata и miniodata сохраняются)
+```
+
+Секреты и пароли задаются через `.env` (шаблон — `.env.example`, сам `.env` в `.gitignore`); при отсутствии `.env` на чистом клоне срабатывают безопасные значения по умолчанию (`mlflow` / `minioadmin`).
+
+### Архитектура стенда
+
+```mermaid
+flowchart LR
+    Client["Клиент / curl :8000"] --> API["api (FastAPI, :8000)\n384M RAM | 1.0 CPU"]
+    API -- "REST HTTP (http://mlflow:5000)" --> MLflow["mlflow (Tracking & Registry, :5000)\n512M RAM | 0.5 CPU"]
+    API -. "fallback (../models:/app/models:ro)" .-> LocalModel[("models/model.joblib")]
+    MLflow -- "postgresql://postgres:5432" --> PG["postgres:16-alpine\n256M RAM | 0.5 CPU"]
+    PG --- PGVol[("volume: pgdata")]
+    MLflow -- "S3 (http://minio:9000)" --> MinIO["minio (:9000 API, :9001 UI)\n256M RAM | 0.5 CPU"]
+    MinIO --- MinIOVol[("volume: miniodata")]
+    Init["minio-init (one-shot mc mb)\n128M RAM"] -- "создаёт s3://mlflow" --> MinIO
+```
+
+### Лимиты ресурсов и автоматическая инициализация
+
+- `minio-init` (`bitnamilegacy/minio-client:latest`) дожидается `service_healthy` от `minio`, автоматически создаёт бакет `mlflow` и завершается со статусом `exited (0)` — после `docker compose down -v && docker compose up -d` ручных действий не требуется.
+- `postgres` и `minio` имеют `healthcheck` (`pg_isready` и `mc ready local`), а `mlflow` стартует только после `service_healthy` обоих хранилищ и `service_completed_successfully` у `minio-init`.
+- Все контейнеры ограничены по памяти (`api`: 384 МБ, `mlflow --workers 1`: 512 МБ, `postgres`: 256 МБ, `minio`: 256 МБ, `minio-init`: 128 МБ), что исключает каскадный OOM при утечке памяти в одном сервисе и позволяет стенду свободно работать на ноутбуках с 8 ГБ ОЗУ.
+- Контейнер `api` не включает тяжёлый `mlflow` SDK (образ остаётся 165 МБ) и при наличии `http://mlflow:5000` забирает `@champion` / `Production` через REST API и `httpx` с проверкой сигнатуры.
+
+### Отказоустойчивость при падении MLflow
+
+При остановке трекинг-сервера (`docker compose -f docker/docker-compose.yml stop mlflow`) сервис `api` не падает: быстрая TCP/DNS-проверка (`_is_tracking_reachable`) фиксирует недоступность `http://mlflow:5000`, пишет `WARNING` в лог и загружает локальный `/app/models/model.joblib` — эндпоинт `/predict` продолжает отвечать `200 OK` с версией `local:logreg:...`.
 
 ## Правила проекта
 
