@@ -87,6 +87,9 @@ jobs:
           PRED=$(curl -sf -X POST localhost:8000/predict -H 'Content-Type: application/json' -d @examples/request.json)
           echo "$PRED"
           echo "$PRED" | grep -q '"churn_probability"'
+          INFO=$(curl -sf localhost:8000/model/info)
+          echo "$INFO"
+          echo "$INFO" | grep -q '"service_version"'
 
       - name: Собрать SBOM
         uses: anchore/sbom-action@v0

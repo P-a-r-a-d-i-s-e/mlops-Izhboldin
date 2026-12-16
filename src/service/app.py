@@ -18,6 +18,7 @@ from src.service.schemas import (
     Explanation,
     FeatureContribution,
     HealthResponse,
+    ModelInfoResponse,
     Prediction,
     ReadyResponse,
     ReloadResponse,
@@ -38,7 +39,7 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(
     title="Churn Prediction Service",
-    version="1.0.0",
+    version="1.1.0",
     lifespan=lifespan,
 )
 
@@ -91,6 +92,15 @@ def ready() -> ReadyResponse:
     if not holder.loaded:
         raise HTTPException(status_code=503, detail="Модель не загружена")
     return ReadyResponse(status="ready", model_version=holder.version)
+
+
+@app.get("/model/info", response_model=ModelInfoResponse, tags=["service"])
+def model_info() -> ModelInfoResponse:
+    """Версия сервиса и метаданные загруженной модели."""
+    if not holder.loaded:
+        raise HTTPException(status_code=503, detail="Модель не загружена")
+    details = holder.version_details()
+    return ModelInfoResponse(service_version=app.version, **details)
 
 
 @app.post("/reload", response_model=ReloadResponse, tags=["service"])

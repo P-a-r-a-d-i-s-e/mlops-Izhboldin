@@ -1,6 +1,6 @@
 [project]
 name = "churn-mlops"
-version = "1.0.0"
+version = "1.1.0"
 description = "Сквозной учебный проект курса MLOps: сервис предсказания оттока"
 requires-python = ">=3.9"
 

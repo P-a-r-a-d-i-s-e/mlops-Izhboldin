@@ -83,3 +83,14 @@ class Explanation(BaseModel):
     method: Literal["linear_contribution", "global_importance"]
     top_features: list[FeatureContribution]
     model_version: str
+
+
+class ModelInfoResponse(BaseModel):
+    service_version: str
+    source: str
+    name: str
+    alias: str
+    version: str
+    created_at: Optional[str] = None
+    run_id: Optional[str] = None
+    git_sha: Optional[str] = None

@@ -19,7 +19,7 @@
 - Автогенерация таблицы лидеров из MLflow (`scripts/leaderboard.py`, `reports/LEADERBOARD.md`) и управление версиями в Model Registry (`src/service/model_loader.py`, `scripts/promote.py`, `docs/model-promotion.md`).
 - Автоматическое тестирование ML-пайплайна и API (`tests/`): проверки схемы и воспроизводимости данных, препроцессинга, поведенческих свойств, метаморфных инвариантов, скорости инференса и контракта FastAPI (`pytest`).
 - Автоматический CI на GitHub Actions (`.github/workflows/ci.yml`): параллельные job `quality` (формат, линтер, `pytest` с покрытием), `pipeline` (воспроизведение на `--n 4000`, quality gate, публикация отчёта и комментария с метриками и дельтой в PR) и `docker` (сборка образа и проверка `whoami == appuser`).
-- Инференс-сервис на FastAPI (`src/service/app.py`, `src/service/schemas.py`): загрузка модели в `lifespan`, `/health`, `/ready`, `/predict`, `/predict/batch`, `/explain`, `/reload`, строгая Pydantic-валидация и сквозной `X-Request-ID`.
+- Инференс-сервис на FastAPI (`src/service/app.py`, `src/service/schemas.py`): загрузка модели в `lifespan`, `/health`, `/ready`, `/model/info`, `/predict`, `/predict/batch`, `/explain`, `/reload`, строгая Pydantic-валидация и сквозной `X-Request-ID`.
 - Контейнеризация (`docker/Dockerfile`, `.dockerignore`, `docker/requirements-service.txt`): multi-stage сборка на базе `python:3.11-slim@sha256:...`, запуск от `appuser`, `HEALTHCHECK` и разделение runtime-зависимостей от библиотек обучения.
 - Локальный прод-стенд (`docker/docker-compose.yml`, `docker/Dockerfile.mlflow`): `api` + `mlflow` + `postgres` + `minio` + авто-инициализация бакета `minio-init`, healthchecks, лимиты памяти и вынос секретов в `.env`.
 - CD и публикация релизов (`.github/workflows/cd.yml`): сборка по тегу `v*`, обучение модели, гейт размера `< 500 МБ`, smoke-проверка `/health` и `/predict`, генерация `SBOM` (`sbom.spdx.json`) и публикация в GHCR.
@@ -84,7 +84,7 @@ python scripts/leaderboard.py
 Запуск опубликованного сервиса одной командой (без клонирования и Python):
 
 ```bash
-docker run --rm -p 8000:8000 ghcr.io/p-a-r-a-d-i-s-e/mlops-izhboldin:1.0.0
+docker run --rm -p 8000:8000 ghcr.io/p-a-r-a-d-i-s-e/mlops-izhboldin:1.1.0
 ```
 
 Локальная разработка:
@@ -109,15 +109,15 @@ pytest --cov=src --cov-report=term-missing
 
 ## Тестирование и покрытие
 
-Набор из 41 теста (`tests/test_smoke.py`, `tests/test_data.py`, `tests/test_features.py`, `tests/test_model.py`, `tests/test_api.py`, `tests/test_model_loader.py`) проверяет:
+Набор из 43 тестов (`tests/test_smoke.py`, `tests/test_data.py`, `tests/test_features.py`, `tests/test_model.py`, `tests/test_api.py`, `tests/test_model_loader.py`) проверяет:
 
 - целостность схемы, диапазоны признаков, отсутствие дубликатов `customer_id`, заполнение `total_charges`, детерминированность генерации и стратифицированного разбиения, валидаторы `CHECKS`;
 - устойчивость препроцессинга к неизвестным категориям, перестановке колонок, одной строке с пропусками и отсутствие утечки `churn` и `customer_id` в признаки;
 - поведенческие свойства модели (рост обращений в поддержку повышает риск оттока; более длинный контракт и больший стаж `tenure_months` снижают риск оттока), порог качества `ROC-AUC > 0.70`, детерминизм переобучения и независимость предсказания от соседей по батчу;
 - два метаморфных теста (дублирование строки и добавление лишней неизвестной колонки не меняют ответ) и тест производительности инференса (`1000` строк быстрее `1.0` с, маркер `@pytest.mark.slow`);
-- контракт FastAPI через `TestClient`: `/health`, `/ready`, `/predict`, `/predict/batch`, `/explain`, `/reload`, коды `422` и `503`, передачу `X-Request-ID`, а также загрузчик моделей (`ModelHolder`) по HTTP REST и проверку сигнатуры.
+- контракт FastAPI через `TestClient`: `/health`, `/ready`, `/model/info`, `/predict`, `/predict/batch`, `/explain`, `/reload`, коды `422` и `503`, передачу `X-Request-ID`, а также загрузчик моделей (`ModelHolder`) по HTTP REST и проверку сигнатуры.
 
-Текущее покрытие кода по `pytest --cov=src --cov-report=term-missing` составляет **54 %** (`src/features.py` — 100 %, `src/logging_setup.py` — 100 %, `src/config.py` — 100 %, `src/service/schemas.py` — 100 %, `src/service/app.py` — 91 %).
+Текущее покрытие кода по `pytest --cov=src --cov-report=term-missing` составляет **57 %** (`src/features.py` — 100 %, `src/logging_setup.py` — 100 %, `src/config.py` — 100 %, `src/service/schemas.py` — 100 %, `src/service/app.py` — 91 %, `src/service/model_loader.py` — 56 %).
 
 Почему нет смысла доводить покрытие до 100 %:
 
@@ -163,6 +163,7 @@ make serve
 |---|---|---|
 | `GET /health` | Статус процесса (`ok` / `degraded`), `model_loaded`, `model_version` | `200` |
 | `GET /ready` | Готовность принимать инференс-трафик | `200`, `503` (модель не загружена) |
+| `GET /model/info` | Версия сервиса (`service_version`) и метаданные загруженной модели (`source`, `name`, `alias`, `version`, `run_id`, `git_sha`) | `200`, `503` |
 | `POST /predict` | Предсказание для одного клиента (`Customer`) | `200`, `422`, `503` |
 | `POST /predict/batch` | Батч-предсказание для списка `items` (`1..1000` клиентов) | `200`, `422`, `503` |
 | `POST /explain` | Предсказание и топ-5 вкладов признаков (`linear_contribution` или `global_importance`) | `200`, `422`, `503` |
@@ -308,7 +309,7 @@ flowchart LR
 | Версия | Когда повышается в проекте | Пример |
 |---|---|---|
 | `MAJOR` (`2.0.0`) | Ломающее изменение HTTP-контракта | Удалено/переименовано поле в `Customer` или `Prediction`, изменился код ответа |
-| `MINOR` (`1.1.0`) | Обратно совместимая новая возможность | Новый эндпоинт (`/explain`, `/reload`) или новое необязательное поле в `/health` |
+| `MINOR` (`1.1.0`) | Обратно совместимая новая возможность | В `v1.1.0` добавлен эндпоинт `GET /model/info` поверх `holder.version_details()` без поломки существующих контрактов |
 | `PATCH` (`1.0.1`) | Исправление бага без изменения API | Починка обработки `null` в `total_charges`, обновление SHA-256 дайджеста базового образа |
 
 ### Откат на предыдущий образ

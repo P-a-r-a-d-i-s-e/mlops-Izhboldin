@@ -119,6 +119,7 @@ def test_service_returns_503_when_model_not_loaded(client):
         app_module.holder.version = "not-loaded"
         assert client.get("/health").json()["status"] == "degraded"
         assert client.get("/ready").status_code == 503
+        assert client.get("/model/info").status_code == 503
         assert client.post("/predict", json=VALID).status_code == 503
         assert client.post("/predict/batch", json={"items": [VALID]}).status_code == 503
         assert client.post("/explain", json=VALID).status_code == 503
@@ -141,3 +142,45 @@ def test_reload_endpoint_reloads_model(client, monkeypatch, trained_pipeline):
     assert resp.json() == {"status": "reloaded", "source": "registry", "model_version": "reloaded:v2"}
     app_module.holder.version = "test:fixture"
     app_module.holder.source = "fixture"
+
+
+def test_model_info_returns_service_and_model_metadata(client, monkeypatch):
+    from src.service import app as app_module
+
+    monkeypatch.setattr(
+        app_module.holder,
+        "version_details",
+        lambda: {
+            "source": "registry",
+            "name": "churn-classifier",
+            "alias": "champion",
+            "version": "3",
+            "created_at": "2026-12-15T12:00:00+00:00",
+            "run_id": "run123",
+            "git_sha": "abc1234",
+        },
+    )
+    resp = client.get("/model/info")
+    assert resp.status_code == 200
+    assert resp.json() == {
+        "service_version": "1.1.0",
+        "source": "registry",
+        "name": "churn-classifier",
+        "alias": "champion",
+        "version": "3",
+        "created_at": "2026-12-15T12:00:00+00:00",
+        "run_id": "run123",
+        "git_sha": "abc1234",
+    }
+    assert app_module.app.version == "1.1.0"
+
+
+def test_model_info_local_fallback(client, monkeypatch):
+    monkeypatch.setattr("src.service.model_loader._is_tracking_reachable", lambda *_: False)
+    resp = client.get("/model/info")
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["service_version"] == "1.1.0"
+    assert body["name"] == "churn-classifier"
+    assert body["alias"] == "champion"
+    assert body["version"] == "test:fixture"
