@@ -302,7 +302,7 @@ make down        # остановка контейнеров (тома pgdata и
 
 ### Лимиты ресурсов и автоматическая инициализация
 
-- `minio-init` (`bitnamilegacy/minio-client:latest`) дожидается `service_healthy` от `minio`, автоматически создаёт бакет `mlflow` и завершается со статусом `exited (0)` — после `docker compose down -v && docker compose up -d` ручных действий не требуется.
+- `minio-init` (`bitnamilegacy/minio-client:latest`) дожидается `service_healthy` от `minio`, автоматически создаёт бакеты `mlflow` и `mlops` и завершается со статусом `exited (0)` — после `docker compose down -v && docker compose up -d` ручных действий не требуется.
 - `postgres` и `minio` имеют `healthcheck` (`pg_isready` и `mc ready local`), а `mlflow` стартует только после `service_healthy` обоих хранилищ и `service_completed_successfully` у `minio-init`.
 - Все контейнеры ограничены по памяти (`api`: 384 МБ, `mlflow --workers 1`: 512 МБ, `postgres`: 256 МБ, `minio`: 256 МБ, `prometheus`: 256 МБ с retention `2d`, `grafana`: 256 МБ, `minio-init`: 128 МБ), что исключает каскадный OOM и позволяет стенду стабильно работать на ноутбуках с 8 ГБ ОЗУ.
 - Контейнер `api` не включает тяжёлый `mlflow` SDK (образ остаётся 165 МБ) и при наличии `http://mlflow:5000` забирает `@champion` / `Production` через REST API и `httpx` с проверкой сигнатуры.

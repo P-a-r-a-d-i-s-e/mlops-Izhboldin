@@ -88,7 +88,8 @@ services:
       - >
         mc alias set local http://minio:9000 "$${MINIO_ROOT_USER}" "$${MINIO_ROOT_PASSWORD}" &&
         mc mb --ignore-existing local/mlflow &&
-        echo "bucket mlflow ready"
+        mc mb --ignore-existing local/mlops &&
+        echo "buckets mlflow and mlops ready"
     deploy:
       resources:
         limits:
