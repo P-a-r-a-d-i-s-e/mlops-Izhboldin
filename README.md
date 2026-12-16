@@ -22,6 +22,7 @@
 - Инференс-сервис на FastAPI (`src/service/app.py`, `src/service/schemas.py`): загрузка модели в `lifespan`, `/health`, `/ready`, `/predict`, `/predict/batch`, `/explain`, `/reload`, строгая Pydantic-валидация и сквозной `X-Request-ID`.
 - Контейнеризация (`docker/Dockerfile`, `.dockerignore`, `docker/requirements-service.txt`): multi-stage сборка на базе `python:3.11-slim@sha256:...`, запуск от `appuser`, `HEALTHCHECK` и разделение runtime-зависимостей от библиотек обучения.
 - Локальный прод-стенд (`docker/docker-compose.yml`, `docker/Dockerfile.mlflow`): `api` + `mlflow` + `postgres` + `minio` + авто-инициализация бакета `minio-init`, healthchecks, лимиты памяти и вынос секретов в `.env`.
+- CD и публикация релизов (`.github/workflows/cd.yml`): сборка по тегу `v*`, обучение модели, гейт размера `< 500 МБ`, smoke-проверка `/health` и `/predict`, генерация `SBOM` (`sbom.spdx.json`) и публикация в GHCR.
 - Защита репозитория: `.gitignore`, `.env.example`, `pre-commit` (`ruff`, проверка YAML и больших файлов).
 
 ## Выбор модели
@@ -79,6 +80,14 @@ python scripts/leaderboard.py
 Для запуска без MLflow (в DVC и CI) используется флаг `--no-mlflow`.
 
 ## Быстрый старт
+
+Запуск опубликованного сервиса одной командой (без клонирования и Python):
+
+```bash
+docker run --rm -p 8000:8000 ghcr.io/p-a-r-a-d-i-s-e/mlops-izhboldin:1.0.0
+```
+
+Локальная разработка:
 
 ```bash
 python -m venv .venv
@@ -273,6 +282,53 @@ flowchart LR
 ### Отказоустойчивость при падении MLflow
 
 При остановке трекинг-сервера (`docker compose -f docker/docker-compose.yml stop mlflow`) сервис `api` не падает: быстрая TCP/DNS-проверка (`_is_tracking_reachable`) фиксирует недоступность `http://mlflow:5000`, пишет `WARNING` в лог и загружает локальный `/app/models/model.joblib` — эндпоинт `/predict` продолжает отвечать `200 OK` с версией `local:logreg:...`.
+
+## Релизы и CD (GHCR)
+
+### Как выпускается версия
+
+1. Убедиться, что все проверки CI на `main` зелёные.
+2. Создать аннотированный SemVer-тег и отправить его в GitHub:
+
+   ```bash
+   git tag -a v1.0.0 -m "Первый релиз: сервис предсказания оттока"
+   git push origin v1.0.0
+   ```
+
+3. Workflow `.github/workflows/cd.yml` на тег `v*` автоматически:
+   - обучает модель и применяет quality gate (`src.evaluate`);
+   - собирает образ из `docker/Dockerfile` и проверяет гейт размера (`< 500 МБ`);
+   - поднимает контейнер, дожидается `/health` (`"model_loaded": true`) и проверяет `/predict`;
+   - генерирует опись зависимостей SBOM (`sbom.spdx.json`) и сохраняет её как артефакт `sbom`;
+   - публикует образ в `ghcr.io/p-a-r-a-d-i-s-e/mlops-izhboldin` с тегами `X.Y.Z`, `X.Y` и `sha-...`.
+4. На GitHub в разделе Releases оформляются Release Notes, а для первого релиза пакет в Packages переводится в статус `Public`.
+
+### Семантическое версионирование (`MAJOR.MINOR.PATCH`)
+
+| Версия | Когда повышается в проекте | Пример |
+|---|---|---|
+| `MAJOR` (`2.0.0`) | Ломающее изменение HTTP-контракта | Удалено/переименовано поле в `Customer` или `Prediction`, изменился код ответа |
+| `MINOR` (`1.1.0`) | Обратно совместимая новая возможность | Новый эндпоинт (`/explain`, `/reload`) или новое необязательное поле в `/health` |
+| `PATCH` (`1.0.1`) | Исправление бага без изменения API | Починка обработки `null` в `total_charges`, обновление SHA-256 дайджеста базового образа |
+
+### Откат на предыдущий образ
+
+Если в новом релизе сервиса обнаружена регрессия в коде/API:
+
+1. На хосте/в `docker-compose.yml` переключается тег образа на предыдущую стабильную версию:
+
+   ```bash
+   docker pull ghcr.io/p-a-r-a-d-i-s-e/mlops-izhboldin:1.0.0
+   docker run -d --rm -p 8000:8000 ghcr.io/p-a-r-a-d-i-s-e/mlops-izhboldin:1.0.0
+   ```
+
+2. Сломанный тег не перезаписывается — проблема помечается в Release Notes, а исправление выходит следующим `PATCH`.
+
+### Откат при деградации модели в проде (образ `v1.2.0`, модель `v7`)
+
+Если в продакшене работает образ сервиса `v1.2.0` и модель `v7`, и качество предсказаний деградировало — **откатывается только модель в MLflow Model Registry (`v7` -> `v6`), образ `v1.2.0` не меняется**.
+
+Версия сервиса (`v1.2.0`, код и HTTP-контракт) и версия модели (`v7`, веса и качество) — две независимые оси. Код не ломался, поэтому достаточно вернуть алиас `@champion` (и стадию `Production`) на версию `v6` в MLflow Registry и вызвать `POST /reload` — откат занимает секунды без пересборки и редеплоя контейнера (подробнее в `docs/model-promotion.md`). Образ откатывается только в случае, если деградацию вызвал баг в самом коде сервиса.
 
 ## Правила проекта
 

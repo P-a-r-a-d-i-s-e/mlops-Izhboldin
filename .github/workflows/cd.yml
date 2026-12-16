@@ -14,6 +14,11 @@ jobs:
     steps:
       - uses: actions/checkout@v5
 
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.11"
+          cache: pip
+
       - name: Подготовить модель для образа
         run: |
           pip install -r requirements.txt
@@ -22,16 +27,16 @@ jobs:
           python -m src.train --no-mlflow
           python -m src.evaluate
 
-      - uses: docker/setup-buildx-action@v4
+      - uses: docker/setup-buildx-action@v3
 
-      - uses: docker/login-action@v4
+      - uses: docker/login-action@v3
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
       - id: meta
-        uses: docker/metadata-action@v6
+        uses: docker/metadata-action@v5
         with:
           images: ghcr.io/${{ github.repository }}
           tags: |
@@ -39,23 +44,67 @@ jobs:
             type=semver,pattern={{major}}.{{minor}}
             type=sha
 
-      - uses: docker/build-push-action@v7
+      - name: Собрать образ локально для проверок
+        uses: docker/build-push-action@v6
         with:
           context: .
           file: docker/Dockerfile
-          push: true
+          push: false
+          load: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
-      - name: Проверить образ
+      - name: Выбрать основной тег образа
+        id: pick
+        env:
+          TAGS: ${{ steps.meta.outputs.tags }}
         run: |
-          IMAGE=$(echo "${{ steps.meta.outputs.tags }}" | head -1)
+          IMAGE=$(printf '%s\n' "$TAGS" | head -n 1)
+          echo "image=$IMAGE" >> "$GITHUB_OUTPUT"
+
+      - name: Проверить размер образа (< 500 МБ)
+        run: |
+          IMAGE="${{ steps.pick.outputs.image }}"
+          SIZE=$(docker image inspect "$IMAGE" --format='{{.Size}}')
+          MB=$((SIZE / 1024 / 1024))
+          echo "размер образа: ${MB} МБ (${SIZE} байт)"
+          test "$SIZE" -lt 524288000 || { echo "образ слишком большой: $SIZE"; exit 1; }
+
+      - name: Проверить образ перед публикацией
+        run: |
+          IMAGE="${{ steps.pick.outputs.image }}"
           docker run -d --name check -p 8000:8000 "$IMAGE"
+          trap 'docker rm -f check || true' EXIT
           for i in $(seq 1 20); do
             sleep 2
-            curl -sf localhost:8000/health && break
+            curl -sf localhost:8000/health > /dev/null && break
           done
-          curl -sf localhost:8000/health | grep -q '"model_loaded":true'
-          docker rm -f check
+          HEALTH=$(curl -sf localhost:8000/health)
+          echo "$HEALTH"
+          echo "$HEALTH" | grep -q '"model_loaded":true'
+          PRED=$(curl -sf -X POST localhost:8000/predict -H 'Content-Type: application/json' -d @examples/request.json)
+          echo "$PRED"
+          echo "$PRED" | grep -q '"churn_probability"'
+
+      - name: Собрать SBOM
+        uses: anchore/sbom-action@v0
+        with:
+          image: ${{ steps.pick.outputs.image }}
+          format: spdx-json
+          output-file: sbom.spdx.json
+
+      - name: Приложить SBOM к запуску
+        uses: actions/upload-artifact@v6
+        with:
+          name: sbom
+          path: sbom.spdx.json
+
+      - name: Опубликовать образ в GHCR
+        env:
+          TAGS: ${{ steps.meta.outputs.tags }}
+        run: |
+          for tag in $TAGS; do
+            docker push "$tag"
+          done
