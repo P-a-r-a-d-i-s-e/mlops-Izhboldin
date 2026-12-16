@@ -14,15 +14,16 @@
 - Воспроизводимая подготовка данных (`src/data/prepare.py`): осмысленное заполнение пропусков `total_charges` и стратифицированное разбиение `train / val / test`.
 - Автоматическая валидация данных перед обучением (`src/data/validate.py`, отчёт `reports/validation.json`).
 - Единый `Pipeline` (`src/features.py`, `src/train.py`), паспорт модели `models/model_meta.json`, логирование экспериментов в MLflow (параметры, метрики, `git_sha`, `data_md5`, ROC-кривая, матрица ошибок, модель) и флаг `--no-mlflow` для CI/DVC.
-- Независимая оценка на тесте, порог качества и точки ROC-кривой (`src/evaluate.py`, `reports/eval_metrics.json`, `reports/roc.json`).
+- Независимая оценка на тесте, общий и сегментный quality gate (`min_roc_auc`, `min_roc_auc_segment`) и точки ROC-кривой (`src/evaluate.py`, `reports/eval_metrics.json`, `reports/roc.json`, `reports/SEGMENTS.md`).
 - Воспроизводимый DVC-пайплайн (`dvc.yaml`, `dvc.lock`): стадии `generate -> prepare -> validate -> train -> evaluate`.
 - Автогенерация таблицы лидеров из MLflow (`scripts/leaderboard.py`, `reports/LEADERBOARD.md`) и управление версиями в Model Registry (`src/service/model_loader.py`, `scripts/promote.py`, `docs/model-promotion.md`).
-- Автоматическое тестирование ML-пайплайна и API (`tests/`): проверки схемы и воспроизводимости данных, препроцессинга, поведенческих свойств, метаморфных инвариантов, скорости инференса и контракта FastAPI (`pytest`).
+- Автоматическое тестирование ML-пайплайна и API (`tests/`): проверки схемы и воспроизводимости данных, препроцессинга, поведенческих свойств, метаморфных инвариантов, скорости инференса, дрейфа, сегментного gate и контракта FastAPI (`pytest`).
 - Автоматический CI на GitHub Actions (`.github/workflows/ci.yml`): параллельные job `quality` (формат, линтер, `pytest` с покрытием), `pipeline` (воспроизведение на `--n 4000`, quality gate, публикация отчёта и комментария с метриками и дельтой в PR) и `docker` (сборка образа и проверка `whoami == appuser`).
 - Инференс-сервис на FastAPI (`src/service/app.py`, `src/service/schemas.py`): загрузка модели в `lifespan`, `/health`, `/ready`, `/model/info`, `/metrics`, `/predict`, `/predict/batch`, `/explain`, `/reload`, строгая Pydantic-валидация и сквозной `X-Request-ID`.
 - Контейнеризация (`docker/Dockerfile`, `.dockerignore`, `docker/requirements-service.txt`): multi-stage сборка на базе `python:3.11-slim@sha256:...`, запуск от `appuser`, `HEALTHCHECK` и разделение runtime-зависимостей от библиотек обучения.
 - Локальный прод-стенд (`docker/docker-compose.yml`, `docker/Dockerfile.mlflow`): `api` + `mlflow` + `postgres` + `minio` (`minio-init`) + `prometheus` + `grafana`, healthchecks, лимиты памяти и вынос секретов в `.env`.
-- Наблюдаемость и SLO (`monitoring/`, `docs/slo.md`, `docs/runbook.md`): метрики Prometheus (`/metrics`), 4 правила оповещений (`ModelNotLoaded`, `HighLatencyP95`, `HighErrorRate`, `ErrorBudgetBurningFast`), авто-провижининг дашборда Grafana (6 панелей) и инструкции дежурного.
+- Наблюдаемость и SLO (`monitoring/`, `docs/slo.md`, `docs/runbook.md`): метрики Prometheus (`/metrics`), 6 правил оповещений (`ServiceDown`, `ModelNotLoaded`, `HighLatencyP95`, `HighErrorRate`, `ErrorBudgetBurningFast`, `PredictionDistributionShift`), авто-провижининг дашборда Grafana (6 панелей) и инструкции дежурного.
+- Мониторинг данных и дрейфа (`src/monitoring/drift.py`, `Evidently 0.4.40`): отчёты `reports/drift.html` и `reports/drift.json`, срезный анализ `reports/SEGMENTS.md` и таблица деградации `reports/DRIFT.md`.
 - CD и публикация релизов (`.github/workflows/cd.yml`): сборка по тегу `v*`, обучение модели, гейт размера `< 500 МБ`, smoke-проверка `/health`, `/predict` и `/model/info`, генерация `SBOM` (`sbom.spdx.json`) и публикация в GHCR.
 - Защита репозитория: `.gitignore`, `.env.example`, `pre-commit` (`ruff`, проверка YAML и больших файлов).
 
@@ -110,15 +111,16 @@ pytest --cov=src --cov-report=term-missing
 
 ## Тестирование и покрытие
 
-Набор из 44 тестов (`tests/test_smoke.py`, `tests/test_data.py`, `tests/test_features.py`, `tests/test_model.py`, `tests/test_api.py`, `tests/test_model_loader.py`) проверяет:
+Набор из 48 тестов (`tests/test_smoke.py`, `tests/test_data.py`, `tests/test_features.py`, `tests/test_model.py`, `tests/test_api.py`, `tests/test_model_loader.py`, `tests/test_monitoring_and_segments.py`) проверяет:
 
 - целостность схемы, диапазоны признаков, отсутствие дубликатов `customer_id`, заполнение `total_charges`, детерминированность генерации и стратифицированного разбиения, валидаторы `CHECKS`;
 - устойчивость препроцессинга к неизвестным категориям, перестановке колонок, одной строке с пропусками и отсутствие утечки `churn` и `customer_id` в признаки;
 - поведенческие свойства модели (рост обращений в поддержку повышает риск оттока; более длинный контракт и больший стаж `tenure_months` снижают риск оттока), порог качества `ROC-AUC > 0.70`, детерминизм переобучения и независимость предсказания от соседей по батчу;
 - два метаморфных теста (дублирование строки и добавление лишней неизвестной колонки не меняют ответ) и тест производительности инференса (`1000` строк быстрее `1.0` с, маркер `@pytest.mark.slow`);
-- контракт FastAPI через `TestClient`: `/health`, `/ready`, `/model/info`, `/metrics` (счётчики/гистограммы/gauge Prometheus), `/predict`, `/predict/batch`, `/explain`, `/reload`, коды `422` и `503`, передачу `X-Request-ID`, а также загрузчик моделей (`ModelHolder`) по HTTP REST и проверку сигнатуры.
+- контракт FastAPI через `TestClient`: `/health`, `/ready`, `/model/info`, `/metrics` (счётчики/гистограммы/gauge Prometheus), `/predict`, `/predict/batch`, `/explain`, `/reload`, коды `422` и `503`, передачу `X-Request-ID`, а также загрузчик моделей (`ModelHolder`) по HTTP REST и проверку сигнатуры;
+- детектор дрейфа Evidently (`train` vs `val` без дрейфа и `--drift` с дрейфом) и сегментный quality gate в `src/evaluate.py`.
 
-Текущее покрытие кода по `pytest --cov=src --cov-report=term-missing` составляет **59 %** (`src/features.py` — 100 %, `src/logging_setup.py` — 100 %, `src/config.py` — 100 %, `src/service/schemas.py` — 100 %, `src/service/app.py` — 92 %, `src/service/model_loader.py` — 56 %).
+Текущее покрытие кода по `pytest --cov=src --cov-report=term-missing` составляет **61 %** (`src/features.py` — 100 %, `src/logging_setup.py` — 100 %, `src/config.py` — 100 %, `src/service/schemas.py` — 100 %, `src/service/app.py` — 92 %, `src/monitoring/drift.py` — 67 %, `src/service/model_loader.py` — 56 %).
 
 Почему нет смысла доводить покрытие до 100 %:
 
@@ -314,17 +316,40 @@ flowchart LR
 
 ### Алерты, SLO и runbook
 
-В `monitoring/alerts.yml` настроены 5 правил (у каждого заданы `for` и инструкция `action`, подробный регламент — в `docs/runbook.md`):
+В `monitoring/alerts.yml` настроены 6 правил (у каждого заданы `for` и инструкция `action`, подробный регламент — в `docs/runbook.md`):
 
 - `ServiceDown` (`critical`, `for: 30s`): `up{job="churn-api"} == 0` (контейнер `api` остановлен или недоступен).
 - `ModelNotLoaded` (`critical`, `for: 1m`): `model_loaded == 0` (процесс жив, но модель не загружена).
 - `HighLatencyP95` (`warning`, `for: 5m`): `p95 > 500 мс`.
 - `HighErrorRate` (`critical`, `for: 1m`): доля ошибок > **5 %** за 5 минут. Порог `5 %` выбран как баланс: `1 %` при низком ночном трафике срабатывает ложно от одиночных сбоев или рестарта, а `20 %` реагирует слишком поздно, когда пятая часть пользователей уже не получает прогнозы.
 - `ErrorBudgetBurningFast` (`warning`, `for: 15m`): скорость расхода бюджета ошибок SLO превышает норму в 14 раз.
+- `PredictionDistributionShift` (`warning`, `for: 10m`): медиана `prediction_probability > 0.25` (ранний онлайн-сигнал сдвига предсказаний).
 
 SLO (`docs/slo.md`): **99 % запросов к инференсу обрабатываются быстрее 300 мс за календарный месяц** (бюджет ошибок — 1 %).
 
 **Почему `model_loaded == 0` — `critical`, а `p95 > 500ms` — `warning` (и роль колл-центра):** когда модель не загружена, сервис полностью неработоспособен и отдаёт `503` на каждый запрос (полный простой бизнес-функции). При `p95 > 500ms` прогнозы продолжают приходить с деградацией скорости. Однако если сервис вызывается оператором колл-центра вживую во время диалога с клиентом, пауза свыше ~300–500 мс срывает разговор и вызывает таймауты CRM, поэтому для онлайн-сценария целевой порог держат на уровне `300 мс` (SLO) и при затяжном превышении эскалируют задержку до `critical` / заморозки релизов.
+
+## Мониторинг данных, дрейф и сегментный gate
+
+Проверка дрейфа (`src/monitoring/drift.py`, `Evidently 0.4.40`):
+
+```bash
+make drift
+```
+
+Команда генерирует срез «следующего квартала» (`data/raw/fresh.csv`, `--drift`) и строит отчёт относительно обучающей выборки `data/processed/train.csv` в двух форматах: визуальный `reports/drift.html` для разбора человеком и машиночитаемый `reports/drift.json` для автоматического пайплайна переобучения.
+
+### Основные результаты (подробнее в `reports/DRIFT.md` и `reports/SEGMENTS.md`)
+
+- **Контроль `train.csv` vs `val.csv`:** `dataset_drift = false`, `0` дрейфующих колонок — инструмент не даёт ложных срабатываний на одном распределении.
+- **Квартальный сдвиг `train.csv` vs `fresh.csv`:** дрейфуют `monthly_charges` (`58.11 -> 75.73`, Wasserstein), `num_support_calls` (`1.09 -> 1.70`, Wasserstein), `total_charges` (Wasserstein) и `internet_service` (доля `fiber` `41.9 % -> 58.4 %`, Jensen-Shannon); доля оттока `churn` выросла с `20.6 %` до `31.2 %`.
+- **Деградация качества:** `ROC-AUC` упал с **`0.8075`** (`test.csv`) до **`0.7883`** (`fresh.csv`, `-0.0192`), а онлайн-медиана предсказанной вероятности `prediction_probability` сместилась с **`0.1440`** до **`0.2988`** (`+0.1549`).
+- **Сегментный quality gate (`src/evaluate.py`):** помимо общего порога `min_roc_auc = 0.75`, проверяется каждый сегмент размером `> 200` строк в разбиениях `contract_type`, `internet_service` и `tenure_bucket` на порог `min_roc_auc_segment = 0.70` (таблица по всем срезам — в `reports/SEGMENTS.md`). Отдельный отчёт Evidently по сегменту `fiber` дополнительно выявляет дрейф `contract_type`, скрытый в общей агрегации.
+
+### Почему нельзя переобучать модель автоматически при каждом обнаруженном дрейфе
+
+1. **Сценарий сбоя ETL (отравление данных):** если в источнике данных сломался парсер или джоин (например, у новых клиентов `monthly_charges` или `tenure_months` временно приезжают как `0` или `NaN`), Evidently мгновенно зафиксирует сильный data drift. Автоматическое переобучение без проверки человека и валидации переобучит модель на битых данных и выкатит сломанную модель в продакшен, где до этого старая модель хоть как-то работала на корректных входах.
+2. **Сезонная или короткая акция / большая выборка:** на миллионе строк статистический тест находит значимым микросдвиг в 0.5 %, а однодневная промо-кампания не меняет долгосрочное поведение. Переобучение оправдано только тогда, когда дрейфуют важные признаки, исключены баги ETL и подтверждено реальное падение качества на свежей разметке (подробнее — `docs/runbook.md`).
 
 ## Релизы и CD (GHCR)
 

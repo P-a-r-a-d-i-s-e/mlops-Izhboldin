@@ -1,6 +1,6 @@
 # Будет расти по ходу курса. Правило: команду, которую приходится
 # вспоминать по истории терминала, оформляем целью здесь.
-.PHONY: help install check data prepare train eval test lint pipeline leaderboard serve docker-build docker-run up down
+.PHONY: help install check data prepare train eval test lint pipeline leaderboard serve docker-build docker-run up down drift
 
 PY := python
 COMPOSE := docker compose -f docker/docker-compose.yml $(if $(wildcard .env),--env-file .env)
@@ -54,3 +54,7 @@ up:              ## Поднять стенд docker-compose
 
 down:            ## Погасить стенд docker-compose
 	$(COMPOSE) down
+
+drift:           ## Сгенерировать срез с дрейфом и построить отчёт Evidently
+	$(PY) -m src.data.generate --drift --out data/raw/fresh.csv --n 5000
+	$(PY) -m src.monitoring.drift --current data/raw/fresh.csv

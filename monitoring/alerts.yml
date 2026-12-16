@@ -54,3 +54,14 @@ groups:
         annotations:
           summary: "Бюджет ошибок SLO расходуется в 14 раз быстрее нормы"
           action: "При таком темпе месячный бюджет (1% запросов > 300 мс) кончится за двое суток. Проверить дашборд Latency и профилировать нагрузку"
+
+      - alert: PredictionDistributionShift
+        expr: |
+          histogram_quantile(0.5, sum(rate(prediction_probability_bucket[10m])) by (le)) > 0.25
+          and sum(rate(prediction_probability_count[10m])) > 0
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Сдвиг распределения предсказанных вероятностей оттока"
+          action: "Запустить make drift и проверить входные признаки на data drift; оценить качество на свежей разметке"

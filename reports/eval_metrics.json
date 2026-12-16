@@ -1,7 +1,74 @@
 {
   "f1": 0.536678,
   "min_roc_auc": 0.75,
+  "min_roc_auc_segment": 0.7,
+  "min_segment_size": 200,
   "pr_auc": 0.528546,
   "roc_auc": 0.807501,
+  "segments": [
+    {
+      "diff_vs_overall": -0.029318,
+      "roc_auc": 0.778183,
+      "segment": "month-to-month",
+      "size": 2015,
+      "split": "contract_type"
+    },
+    {
+      "diff_vs_overall": -0.004161,
+      "roc_auc": 0.80334,
+      "segment": "one_year",
+      "size": 1095,
+      "split": "contract_type"
+    },
+    {
+      "diff_vs_overall": -0.013448,
+      "roc_auc": 0.794053,
+      "segment": "two_year",
+      "size": 890,
+      "split": "contract_type"
+    },
+    {
+      "diff_vs_overall": -0.003117,
+      "roc_auc": 0.804384,
+      "segment": "dsl",
+      "size": 1674,
+      "split": "internet_service"
+    },
+    {
+      "diff_vs_overall": -0.029557,
+      "roc_auc": 0.777944,
+      "segment": "fiber",
+      "size": 1664,
+      "split": "internet_service"
+    },
+    {
+      "diff_vs_overall": -0.046338,
+      "roc_auc": 0.761163,
+      "segment": "none",
+      "size": 662,
+      "split": "internet_service"
+    },
+    {
+      "diff_vs_overall": -0.058233,
+      "roc_auc": 0.749268,
+      "segment": "0-12m",
+      "size": 657,
+      "split": "tenure_bucket"
+    },
+    {
+      "diff_vs_overall": -0.052615,
+      "roc_auc": 0.754886,
+      "segment": "13-36m",
+      "size": 1382,
+      "split": "tenure_bucket"
+    },
+    {
+      "diff_vs_overall": -0.041435,
+      "roc_auc": 0.766066,
+      "segment": "37m+",
+      "size": 1961,
+      "split": "tenure_bucket"
+    }
+  ],
   "threshold": 0.245
 }

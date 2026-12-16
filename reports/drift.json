@@ -1,0 +1,74 @@
+{
+  "dataset_drift": true,
+  "share_of_drifted_columns": 0.363636,
+  "n_drifted_columns": 4,
+  "drifted_columns": [
+    "internet_service",
+    "monthly_charges",
+    "num_support_calls",
+    "total_charges"
+  ],
+  "columns": {
+    "avg_monthly_gb": {
+      "drift_detected": false,
+      "stattest_name": "Wasserstein distance (normed)",
+      "drift_score": 0.009857
+    },
+    "churn": {
+      "drift_detected": false,
+      "stattest_name": "Jensen-Shannon distance",
+      "drift_score": 0.086056
+    },
+    "contract_type": {
+      "drift_detected": false,
+      "stattest_name": "Jensen-Shannon distance",
+      "drift_score": 0.091445
+    },
+    "has_tech_support": {
+      "drift_detected": false,
+      "stattest_name": "Jensen-Shannon distance",
+      "drift_score": 0.005047
+    },
+    "internet_service": {
+      "drift_detected": true,
+      "stattest_name": "Jensen-Shannon distance",
+      "drift_score": 0.116864
+    },
+    "is_senior": {
+      "drift_detected": false,
+      "stattest_name": "Jensen-Shannon distance",
+      "drift_score": 0.001195
+    },
+    "monthly_charges": {
+      "drift_detected": true,
+      "stattest_name": "Wasserstein distance (normed)",
+      "drift_score": 0.824803
+    },
+    "num_support_calls": {
+      "drift_detected": true,
+      "stattest_name": "Wasserstein distance (normed)",
+      "drift_score": 0.573948
+    },
+    "payment_method": {
+      "drift_detected": false,
+      "stattest_name": "Jensen-Shannon distance",
+      "drift_score": 0.003422
+    },
+    "tenure_months": {
+      "drift_detected": false,
+      "stattest_name": "Wasserstein distance (normed)",
+      "drift_score": 0.031117
+    },
+    "total_charges": {
+      "drift_detected": true,
+      "stattest_name": "Wasserstein distance (normed)",
+      "drift_score": 0.45872
+    }
+  },
+  "target_drift": {
+    "column": "churn",
+    "drift_detected": false,
+    "stattest_name": "Jensen-Shannon distance",
+    "drift_score": 0.086056
+  }
+}
