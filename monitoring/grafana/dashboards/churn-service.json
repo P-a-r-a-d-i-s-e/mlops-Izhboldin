@@ -345,7 +345,7 @@
           "placement": "bottom"
         },
         "tooltip": {
-          "mode": "single"
+          "mode": "multi"
         }
       },
       "targets": [
@@ -354,13 +354,104 @@
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "histogram_quantile(0.5, sum(rate(prediction_probability_bucket[10m])) by (le))",
-          "legendFormat": "median p(churn)",
+          "expr": "histogram_quantile(0.5, sum by (variant, le) (rate(prediction_probability_bucket[10m])))",
+          "legendFormat": "{{variant}}",
           "refId": "A"
         }
       ],
-      "title": "Медиана предсказанной вероятности",
+      "title": "Медиана вероятности (champion vs canary)",
       "type": "timeseries"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "min": 0,
+          "unit": "s"
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 7,
+        "w": 12,
+        "x": 0,
+        "y": 14
+      },
+      "id": 7,
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "histogram_quantile(0.95, sum by (variant, le) (rate(prediction_latency_seconds_bucket[5m])))",
+          "legendFormat": "p95 {{variant}}",
+          "refId": "A"
+        }
+      ],
+      "title": "Canary vs Champion: Latency p95",
+      "type": "timeseries"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "decimals": 0,
+          "max": 1,
+          "min": 0,
+          "unit": "percentunit"
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 7,
+        "w": 12,
+        "x": 12,
+        "y": 14
+      },
+      "id": 8,
+      "options": {
+        "colorMode": "value",
+        "graphMode": "area",
+        "justifyMode": "center",
+        "orientation": "auto",
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "textMode": "auto"
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "canary_traffic_share",
+          "legendFormat": "canary share",
+          "refId": "A"
+        }
+      ],
+      "title": "Доля трафика канарейки (canary_traffic_share)",
+      "type": "stat"
     }
   ],
   "refresh": "10s",
@@ -378,5 +469,5 @@
   },
   "title": "Churn Service Monitoring",
   "uid": "churn-service",
-  "version": 1
+  "version": 2
 }

@@ -27,6 +27,11 @@ def client(trained_pipeline):
         app_module.holder.model = trained_pipeline
         app_module.holder.version = "test:fixture"
         app_module.holder.source = "fixture"
+        app_module.holder.canary_model = None
+        app_module.holder.canary_version = "not-loaded"
+        app_module.holder.canary_source = "none"
+        app_module.holder.set_canary_share(0.0)
+        app_module.CANARY_SHARE_GAUGE.set(0.0)
         yield c
 
 
@@ -37,6 +42,8 @@ def test_health_ok(client):
     assert body["status"] == "ok"
     assert body["model_loaded"] is True
     assert body["model_version"] == "test:fixture"
+    assert "canary_loaded" in body
+    assert "canary_share" in body
 
 
 def test_ready_ok(client):
@@ -52,6 +59,7 @@ def test_predict_returns_valid_probability(client):
     assert 0.0 <= body["churn_probability"] <= 1.0
     assert body["churn"] in (0, 1)
     assert body["model_version"] == "test:fixture"
+    assert body["model_variant"] == "champion"
 
 
 def test_predict_with_missing_total_charges_succeeds(client):
@@ -189,18 +197,18 @@ def test_model_info_local_fallback(client, monkeypatch):
 def test_metrics_endpoint_exposes_and_updates_prometheus_metrics(client, monkeypatch, trained_pipeline):
     from src.service import app as app_module
 
-    before_ok = app_module.REQUESTS.labels("predict", "ok")._value.get()
-    before_err = app_module.REQUESTS.labels("predict", "error")._value.get()
+    before_ok = app_module.REQUESTS.labels("predict", "ok", "champion")._value.get()
+    before_err = app_module.REQUESTS.labels("predict", "error", "champion")._value.get()
 
     assert client.post("/predict", json=VALID).status_code == 200
-    after_ok = app_module.REQUESTS.labels("predict", "ok")._value.get()
+    after_ok = app_module.REQUESTS.labels("predict", "ok", "champion")._value.get()
     assert after_ok == before_ok + 1
 
     saved_model = app_module.holder.model
     try:
         app_module.holder.model = None
         assert client.post("/predict", json=VALID).status_code == 503
-        after_err = app_module.REQUESTS.labels("predict", "error")._value.get()
+        after_err = app_module.REQUESTS.labels("predict", "error", "champion")._value.get()
         assert after_err == before_err + 1
     finally:
         app_module.holder.model = saved_model
@@ -219,3 +227,43 @@ def test_metrics_endpoint_exposes_and_updates_prometheus_metrics(client, monkeyp
     assert "prediction_latency_seconds_bucket" in text
     assert "prediction_probability_bucket" in text
     assert "model_loaded" in text
+    assert "canary_traffic_share" in text
+
+
+def test_canary_routing_is_deterministic_and_splits_traffic(client, trained_pipeline):
+    from src.service import app as app_module
+
+    try:
+        app_module.holder.canary_model = trained_pipeline
+        app_module.holder.canary_version = "registry:churn-classifier@challenger"
+        app_module.holder.canary_source = "registry"
+
+        resp = client.post("/canary", json={"share": 0.25})
+        assert resp.status_code == 200
+        assert resp.json() == {
+            "canary_share": 0.25,
+            "canary_loaded": True,
+            "canary_version": "registry:churn-classifier@challenger",
+        }
+
+        variants = []
+        for idx in range(60):
+            cid = f"cust-{idx:04d}"
+            r1 = client.post("/predict", json=dict(VALID, customer_id=cid))
+            r2 = client.post("/predict", json=dict(VALID, customer_id=cid))
+            assert r1.status_code == 200
+            assert r1.json()["model_variant"] == r2.json()["model_variant"]
+            variants.append(r1.json()["model_variant"])
+
+        assert "canary" in variants
+        assert "champion" in variants
+
+        metrics_text = client.get("/metrics").text
+        assert 'variant="canary"' in metrics_text
+        assert 'variant="champion"' in metrics_text
+        assert "canary_traffic_share 0.25" in metrics_text
+    finally:
+        app_module.holder.canary_model = None
+        app_module.holder.canary_version = "not-loaded"
+        app_module.holder.canary_source = "none"
+        client.post("/canary", json={"share": 0.0})

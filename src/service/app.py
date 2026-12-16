@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import hashlib
+import json
 import time
 import uuid
 from contextlib import asynccontextmanager
@@ -15,6 +17,8 @@ from src.service.model_loader import holder
 from src.service.schemas import (
     BatchPrediction,
     BatchRequest,
+    CanaryConfigRequest,
+    CanaryConfigResponse,
     Customer,
     Explanation,
     FeatureContribution,
@@ -30,20 +34,38 @@ log = setup_logging()
 REQUESTS = Counter(
     "prediction_requests_total",
     "Число запросов предсказания",
-    ["endpoint", "status"],
+    ["endpoint", "status", "variant"],
 )
 LATENCY = Histogram(
     "prediction_latency_seconds",
     "Время обработки запроса",
-    ["endpoint"],
+    ["endpoint", "variant"],
     buckets=(0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5),
 )
 PROBA = Histogram(
     "prediction_probability",
     "Распределение предсказанных вероятностей",
+    ["variant"],
     buckets=[i / 10 for i in range(11)],
 )
 MODEL_LOADED = Gauge("model_loaded", "1 — модель загружена, 0 — нет")
+CANARY_SHARE_GAUGE = Gauge("canary_traffic_share", "Доля трафика, направляемая на канареечную модель")
+
+
+def pick_model(customer_key: str) -> str:
+    """Стабильная маршрутизация между champion и canary по MD5-хешу клиента."""
+    if not holder.canary_loaded or holder.canary_share <= 0.0:
+        return "champion"
+    bucket = int(hashlib.md5(customer_key.encode("utf-8")).hexdigest(), 16) % 100
+    return "canary" if bucket < holder.canary_share * 100 else "champion"
+
+
+def _customer_routing_key(customer: Customer, header_id: str | None = None) -> str:
+    if customer.customer_id:
+        return customer.customer_id
+    if header_id:
+        return header_id
+    return json.dumps(customer.model_dump(exclude={"customer_id"}), sort_keys=True)
 
 
 @asynccontextmanager
@@ -51,9 +73,17 @@ async def lifespan(app: FastAPI):
     try:
         holder.load()
         MODEL_LOADED.set(1 if holder.loaded else 0)
-        log.info("модель загружена: version=%s source=%s", holder.version, holder.source)
+        CANARY_SHARE_GAUGE.set(holder.canary_share)
+        log.info(
+            "модель загружена: version=%s source=%s canary=%s (share=%.2f)",
+            holder.version,
+            holder.source,
+            holder.canary_version,
+            holder.canary_share,
+        )
     except Exception as exc:
         MODEL_LOADED.set(0)
+        CANARY_SHARE_GAUGE.set(0.0)
         log.error("не удалось загрузить модель: %s", exc)
     yield
     MODEL_LOADED.set(0)
@@ -105,6 +135,9 @@ def health() -> HealthResponse:
         status="ok" if holder.loaded else "degraded",
         model_loaded=holder.loaded,
         model_version=holder.version,
+        canary_loaded=holder.canary_loaded,
+        canary_share=holder.canary_share,
+        canary_version=holder.canary_version,
     )
 
 
@@ -137,84 +170,151 @@ def reload_model() -> ReloadResponse:
     try:
         holder.load()
         MODEL_LOADED.set(1 if holder.loaded else 0)
+        CANARY_SHARE_GAUGE.set(holder.canary_share)
     except Exception as exc:
         MODEL_LOADED.set(1 if holder.loaded else 0)
         log.error("ошибка перезагрузки модели: %s", exc)
         raise HTTPException(status_code=503, detail=f"Не удалось перезагрузить модель: {exc}") from exc
-    log.info("модель перезагружена: version=%s source=%s", holder.version, holder.source)
+    log.info(
+        "модель перезагружена: version=%s source=%s canary=%s",
+        holder.version,
+        holder.source,
+        holder.canary_version,
+    )
     return ReloadResponse(status="reloaded", source=holder.source, model_version=holder.version)
 
 
+@app.post("/canary", response_model=CanaryConfigResponse, tags=["service"])
+def configure_canary(cfg: CanaryConfigRequest) -> CanaryConfigResponse:
+    """Настроить долю трафика на канареечную модель @challenger."""
+    holder.set_canary_share(cfg.share)
+    if cfg.share > 0.0 and not holder.canary_loaded:
+        holder.load_canary()
+    CANARY_SHARE_GAUGE.set(holder.canary_share)
+    log.info(
+        "канарейка обновлена: share=%.2f loaded=%s version=%s",
+        holder.canary_share,
+        holder.canary_loaded,
+        holder.canary_version,
+    )
+    return CanaryConfigResponse(
+        canary_share=holder.canary_share,
+        canary_loaded=holder.canary_loaded,
+        canary_version=holder.canary_version,
+    )
+
+
 @app.post("/predict", response_model=Prediction, tags=["inference"])
-def predict(customer: Customer) -> Prediction:
+def predict(customer: Customer, request: Request) -> Prediction:
     start = time.perf_counter()
+    variant = pick_model(_customer_routing_key(customer, request.headers.get("X-Customer-ID")))
     try:
         if not holder.loaded:
             raise HTTPException(status_code=503, detail="Модель не загружена")
         params = load_params()
         threshold = float(params["evaluate"]["threshold"])
         df = _to_dataframe([customer], feature_columns(params))
-        proba = float(holder.model.predict_proba(df)[0, 1])
+        active_model = holder.canary_model if variant == "canary" else holder.model
+        active_version = holder.canary_version if variant == "canary" else holder.version
+        proba = float(active_model.predict_proba(df)[0, 1])
         result = Prediction(
             churn_probability=round(proba, 6),
             churn=int(proba >= threshold),
             threshold=threshold,
-            model_version=holder.version,
+            model_version=active_version,
+            model_variant=variant,
         )
-        PROBA.observe(proba)
-        REQUESTS.labels("predict", "ok").inc()
+        PROBA.labels(variant=variant).observe(proba)
+        REQUESTS.labels("predict", "ok", variant).inc()
         return result
     except Exception:
-        REQUESTS.labels("predict", "error").inc()
+        REQUESTS.labels("predict", "error", variant).inc()
         raise
     finally:
-        LATENCY.labels("predict").observe(time.perf_counter() - start)
+        LATENCY.labels("predict", variant).observe(time.perf_counter() - start)
 
 
 @app.post("/predict/batch", response_model=BatchPrediction, tags=["inference"])
-def predict_batch(batch: BatchRequest) -> BatchPrediction:
+def predict_batch(batch: BatchRequest, request: Request) -> BatchPrediction:
     start = time.perf_counter()
+    header_id = request.headers.get("X-Customer-ID")
+    overall_variant = "champion"
     try:
         if not holder.loaded:
             raise HTTPException(status_code=503, detail="Модель не загружена")
         params = load_params()
         threshold = float(params["evaluate"]["threshold"])
-        df = _to_dataframe(batch.items, feature_columns(params))
-        probas = holder.model.predict_proba(df)[:, 1]
-        predictions = [
-            Prediction(
-                churn_probability=round(float(p), 6),
-                churn=int(p >= threshold),
-                threshold=threshold,
-                model_version=holder.version,
-            )
-            for p in probas
-        ]
-        for p in probas:
-            PROBA.observe(float(p))
-        REQUESTS.labels("predict_batch", "ok").inc()
-        return BatchPrediction(predictions=predictions, count=len(predictions))
+        cols = feature_columns(params)
+
+        if not holder.canary_loaded or holder.canary_share <= 0.0:
+            df = _to_dataframe(batch.items, cols)
+            probas = holder.model.predict_proba(df)[:, 1]
+            predictions = [
+                Prediction(
+                    churn_probability=round(float(p), 6),
+                    churn=int(p >= threshold),
+                    threshold=threshold,
+                    model_version=holder.version,
+                    model_variant="champion",
+                )
+                for p in probas
+            ]
+            for p in probas:
+                PROBA.labels(variant="champion").observe(float(p))
+            REQUESTS.labels("predict_batch", "ok", "champion").inc()
+            return BatchPrediction(predictions=predictions, count=len(predictions))
+
+        variants = [pick_model(_customer_routing_key(item, header_id)) for item in batch.items]
+        predictions_opt: list[Prediction | None] = [None] * len(batch.items)
+        for v in ("champion", "canary"):
+            idxs = [i for i, var in enumerate(variants) if var == v]
+            if not idxs:
+                continue
+            sub_df = _to_dataframe([batch.items[i] for i in idxs], cols)
+            active_model = holder.canary_model if v == "canary" else holder.model
+            active_version = holder.canary_version if v == "canary" else holder.version
+            probas = active_model.predict_proba(sub_df)[:, 1]
+            for pos, p in zip(idxs, probas, strict=True):
+                prob_val = float(p)
+                PROBA.labels(variant=v).observe(prob_val)
+                predictions_opt[pos] = Prediction(
+                    churn_probability=round(prob_val, 6),
+                    churn=int(prob_val >= threshold),
+                    threshold=threshold,
+                    model_version=active_version,
+                    model_variant=v,
+                )
+        if any(v == "canary" for v in variants) and not any(v == "champion" for v in variants):
+            overall_variant = "canary"
+        REQUESTS.labels("predict_batch", "ok", overall_variant).inc()
+        return BatchPrediction(
+            predictions=[p for p in predictions_opt if p is not None],
+            count=len(batch.items),
+        )
     except Exception:
-        REQUESTS.labels("predict_batch", "error").inc()
+        REQUESTS.labels("predict_batch", "error", overall_variant).inc()
         raise
     finally:
-        LATENCY.labels("predict_batch").observe(time.perf_counter() - start)
+        LATENCY.labels("predict_batch", overall_variant).observe(time.perf_counter() - start)
 
 
 @app.post("/explain", response_model=Explanation, tags=["inference"])
-def explain(customer: Customer) -> Explanation:
+def explain(customer: Customer, request: Request) -> Explanation:
     """Вклад каждого признака в предсказание."""
     start = time.perf_counter()
+    variant = pick_model(_customer_routing_key(customer, request.headers.get("X-Customer-ID")))
     try:
         if not holder.loaded:
             raise HTTPException(status_code=503, detail="Модель не загружена")
         params = load_params()
         threshold = float(params["evaluate"]["threshold"])
         df = _to_dataframe([customer], feature_columns(params))
-        proba = float(holder.model.predict_proba(df)[0, 1])
+        active_model = holder.canary_model if variant == "canary" else holder.model
+        active_version = holder.canary_version if variant == "canary" else holder.version
+        proba = float(active_model.predict_proba(df)[0, 1])
 
-        pre = holder.model.named_steps["preprocess"]
-        est = holder.model.named_steps["model"]
+        pre = active_model.named_steps["preprocess"]
+        est = active_model.named_steps["model"]
         transformed = pre.transform(df)
         feature_names = [name.split("__", 1)[-1] for name in pre.get_feature_names_out()]
 
@@ -232,17 +332,18 @@ def explain(customer: Customer) -> Explanation:
             FeatureContribution(feature=feature_names[i], contribution=round(float(raw_values[i]), 6))
             for i in top_idx
         ]
-        PROBA.observe(proba)
-        REQUESTS.labels("explain", "ok").inc()
+        PROBA.labels(variant=variant).observe(proba)
+        REQUESTS.labels("explain", "ok", variant).inc()
         return Explanation(
             churn_probability=round(proba, 6),
             churn=int(proba >= threshold),
             method=method,
             top_features=top_features,
-            model_version=holder.version,
+            model_version=active_version,
+            model_variant=variant,
         )
     except Exception:
-        REQUESTS.labels("explain", "error").inc()
+        REQUESTS.labels("explain", "error", variant).inc()
         raise
     finally:
-        LATENCY.labels("explain").observe(time.perf_counter() - start)
+        LATENCY.labels("explain", variant).observe(time.perf_counter() - start)

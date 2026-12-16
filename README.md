@@ -19,11 +19,12 @@
 - Автогенерация таблицы лидеров из MLflow (`scripts/leaderboard.py`, `reports/LEADERBOARD.md`) и управление версиями в Model Registry (`src/service/model_loader.py`, `scripts/promote.py`, `docs/model-promotion.md`).
 - Автоматическое тестирование ML-пайплайна и API (`tests/`): проверки схемы и воспроизводимости данных, препроцессинга, поведенческих свойств, метаморфных инвариантов, скорости инференса, дрейфа, сегментного gate и контракта FastAPI (`pytest`).
 - Автоматический CI на GitHub Actions (`.github/workflows/ci.yml`): параллельные job `quality` (формат, линтер, `pytest` с покрытием), `pipeline` (воспроизведение на `--n 4000`, quality gate, публикация отчёта и комментария с метриками и дельтой в PR) и `docker` (сборка образа и проверка `whoami == appuser`).
-- Инференс-сервис на FastAPI (`src/service/app.py`, `src/service/schemas.py`): загрузка модели в `lifespan`, `/health`, `/ready`, `/model/info`, `/metrics`, `/predict`, `/predict/batch`, `/explain`, `/reload`, строгая Pydantic-валидация и сквозной `X-Request-ID`.
+- Инференс-сервис на FastAPI (`src/service/app.py`, `src/service/schemas.py`): загрузка модели в `lifespan`, `/health`, `/ready`, `/model/info`, `/metrics`, `/predict`, `/predict/batch`, `/explain`, `/reload`, `/canary` (детерминированная маршрутизация `champion` / `@challenger`), строгая Pydantic-валидация и сквозной `X-Request-ID`.
 - Контейнеризация (`docker/Dockerfile`, `.dockerignore`, `docker/requirements-service.txt`): multi-stage сборка на базе `python:3.11-slim@sha256:...`, запуск от `appuser`, `HEALTHCHECK` и разделение runtime-зависимостей от библиотек обучения.
 - Локальный прод-стенд (`docker/docker-compose.yml`, `docker/Dockerfile.mlflow`): `api` + `mlflow` + `postgres` + `minio` (`minio-init`) + `prometheus` + `grafana`, healthchecks, лимиты памяти и вынос секретов в `.env`.
-- Наблюдаемость и SLO (`monitoring/`, `docs/slo.md`, `docs/runbook.md`): метрики Prometheus (`/metrics`), 6 правил оповещений (`ServiceDown`, `ModelNotLoaded`, `HighLatencyP95`, `HighErrorRate`, `ErrorBudgetBurningFast`, `PredictionDistributionShift`), авто-провижининг дашборда Grafana (6 панелей) и инструкции дежурного.
+- Наблюдаемость и SLO (`monitoring/`, `docs/slo.md`, `docs/runbook.md`): метрики Prometheus (`/metrics` с разбивкой по `variant`), 6 правил оповещений (`ServiceDown`, `ModelNotLoaded`, `HighLatencyP95`, `HighErrorRate`, `ErrorBudgetBurningFast`, `PredictionDistributionShift`), авто-провижининг дашборда Grafana (8 панелей, включая канареечный выкат) и инструкции дежурного.
 - Мониторинг данных и дрейфа (`src/monitoring/drift.py`, `Evidently 0.4.40`): отчёты `reports/drift.html` и `reports/drift.json`, срезный анализ `reports/SEGMENTS.md` и таблица деградации `reports/DRIFT.md`.
+- Оркестрация переобучения и канареечный выкат (`src/flows/retrain.py`, Prefect 2): ночная проверка дрейфа, guardrails безопасности данных (`min_rows`, `max_missing_share`), честное сравнение кандидата с прод-моделью на общем `fresh_test`, канарейка `@challenger` с автооткатом, промоут и журнал прогонов `reports/retrain_log.jsonl`.
 - CD и публикация релизов (`.github/workflows/cd.yml`): сборка по тегу `v*`, обучение модели, гейт размера `< 500 МБ`, smoke-проверка `/health`, `/predict` и `/model/info`, генерация `SBOM` (`sbom.spdx.json`) и публикация в GHCR.
 - Защита репозитория: `.gitignore`, `.env.example`, `pre-commit` (`ruff`, проверка YAML и больших файлов).
 
@@ -111,16 +112,17 @@ pytest --cov=src --cov-report=term-missing
 
 ## Тестирование и покрытие
 
-Набор из 48 тестов (`tests/test_smoke.py`, `tests/test_data.py`, `tests/test_features.py`, `tests/test_model.py`, `tests/test_api.py`, `tests/test_model_loader.py`, `tests/test_monitoring_and_segments.py`) проверяет:
+Набор из 53 тестов (`tests/test_smoke.py`, `tests/test_data.py`, `tests/test_features.py`, `tests/test_model.py`, `tests/test_api.py`, `tests/test_model_loader.py`, `tests/test_monitoring_and_segments.py`, `tests/test_retrain_flow.py`) проверяет:
 
 - целостность схемы, диапазоны признаков, отсутствие дубликатов `customer_id`, заполнение `total_charges`, детерминированность генерации и стратифицированного разбиения, валидаторы `CHECKS`;
 - устойчивость препроцессинга к неизвестным категориям, перестановке колонок, одной строке с пропусками и отсутствие утечки `churn` и `customer_id` в признаки;
 - поведенческие свойства модели (рост обращений в поддержку повышает риск оттока; более длинный контракт и больший стаж `tenure_months` снижают риск оттока), порог качества `ROC-AUC > 0.70`, детерминизм переобучения и независимость предсказания от соседей по батчу;
 - два метаморфных теста (дублирование строки и добавление лишней неизвестной колонки не меняют ответ) и тест производительности инференса (`1000` строк быстрее `1.0` с, маркер `@pytest.mark.slow`);
-- контракт FastAPI через `TestClient`: `/health`, `/ready`, `/model/info`, `/metrics` (счётчики/гистограммы/gauge Prometheus), `/predict`, `/predict/batch`, `/explain`, `/reload`, коды `422` и `503`, передачу `X-Request-ID`, а также загрузчик моделей (`ModelHolder`) по HTTP REST и проверку сигнатуры;
-- детектор дрейфа Evidently (`train` vs `val` без дрейфа и `--drift` с дрейфом) и сегментный quality gate в `src/evaluate.py`.
+- контракт FastAPI через `TestClient`: `/health`, `/ready`, `/model/info`, `/metrics` (счётчики/гистограммы/gauge Prometheus с меткой `variant`), `/predict`, `/predict/batch`, `/explain`, `/reload`, `/canary` (детерминированное сплитование трафика `champion` / `canary`), коды `422` и `503`, передачу `X-Request-ID`, а также загрузчик моделей (`ModelHolder`) по HTTP REST и проверку сигнатуры;
+- детектор дрейфа Evidently (`train` vs `val` без дрейфа и `--drift` с дрейфом) и сегментный quality gate в `src/evaluate.py`;
+- оркестратор переобучения (`src/flows/retrain.py`): guardrails безопасности свежей выгрузки (`min_rows`, `max_missing_share`), три исхода (`skipped`, `rejected`, `promoted`), сравнение моделей на общем тесте, откат канарейки при всплеске ошибок и запись `reports/retrain_log.jsonl`.
 
-Текущее покрытие кода по `pytest --cov=src --cov-report=term-missing` составляет **61 %** (`src/features.py` — 100 %, `src/logging_setup.py` — 100 %, `src/config.py` — 100 %, `src/service/schemas.py` — 100 %, `src/service/app.py` — 92 %, `src/monitoring/drift.py` — 67 %, `src/service/model_loader.py` — 56 %).
+Текущее покрытие кода по `pytest --cov=src --cov-report=term-missing` составляет **62 %** (`src/features.py` — 100 %, `src/logging_setup.py` — 100 %, `src/config.py` — 100 %, `src/service/schemas.py` — 100 %, `src/service/app.py` — 84 %, `src/flows/retrain.py` — 68 %, `src/monitoring/drift.py` — 67 %, `src/service/model_loader.py` — 55 %).
 
 Почему нет смысла доводить покрытие до 100 %:
 
@@ -164,14 +166,15 @@ make serve
 
 | Метод и путь | Назначение | Коды ответа |
 |---|---|---|
-| `GET /health` | Статус процесса (`ok` / `degraded`), `model_loaded`, `model_version` | `200` |
+| `GET /health` | Статус процесса (`ok` / `degraded`), `model_loaded`, `model_version`, поля канарейки (`canary_loaded`, `canary_share`) | `200` |
 | `GET /ready` | Готовность принимать инференс-трафик | `200`, `503` (модель не загружена) |
 | `GET /model/info` | Версия сервиса (`service_version`) и метаданные загруженной модели (`source`, `name`, `alias`, `version`, `run_id`, `git_sha`) | `200`, `503` |
-| `GET /metrics` | Метрики сервиса в формате Prometheus (`prediction_requests_total`, `prediction_latency_seconds`, `prediction_probability`, `model_loaded`) | `200` |
-| `POST /predict` | Предсказание для одного клиента (`Customer`) | `200`, `422`, `503` |
+| `GET /metrics` | Метрики сервиса в формате Prometheus (`prediction_requests_total`, `prediction_latency_seconds`, `prediction_probability`, `model_loaded`, `canary_traffic_share`) | `200` |
+| `POST /predict` | Предсказание для одного клиента (`Customer`, маршрутизация `champion` / `canary` по `customer_id`) | `200`, `422`, `503` |
 | `POST /predict/batch` | Батч-предсказание для списка `items` (`1..1000` клиентов) | `200`, `422`, `503` |
 | `POST /explain` | Предсказание и топ-5 вкладов признаков (`linear_contribution` или `global_importance`) | `200`, `422`, `503` |
-| `POST /reload` | Перезагрузка модели без рестарта процесса | `200`, `503` |
+| `POST /reload` | Перезагрузка `@champion` и `@challenger` без рестарта процесса | `200`, `503` |
+| `POST /canary` | Динамическое изменение доли трафика на `@challenger` (`share` в `[0.0, 1.0]`) | `200`, `422` |
 
 Формат входного объекта `Customer` (пример: `examples/request.json`):
 
@@ -350,6 +353,27 @@ make drift
 
 1. **Сценарий сбоя ETL (отравление данных):** если в источнике данных сломался парсер или джоин (например, у новых клиентов `monthly_charges` или `tenure_months` временно приезжают как `0` или `NaN`), Evidently мгновенно зафиксирует сильный data drift. Автоматическое переобучение без проверки человека и валидации переобучит модель на битых данных и выкатит сломанную модель в продакшен, где до этого старая модель хоть как-то работала на корректных входах.
 2. **Сезонная или короткая акция / большая выборка:** на миллионе строк статистический тест находит значимым микросдвиг в 0.5 %, а однодневная промо-кампания не меняет долгосрочное поведение. Переобучение оправдано только тогда, когда дрейфуют важные признаки, исключены баги ETL и подтверждено реальное падение качества на свежей разметке (подробнее — `docs/runbook.md`).
+
+## Автопереобучение (Prefect) и канареечный выкат
+
+Автоматический flow `src/flows/retrain.py` (Prefect 2) запускается вручную (`make retrain`) или по расписанию (`--serve`, `cron="0 3 * * *"` — каждую ночь запускает проверку дрейфа, а не безусловное переобучение):
+
+```text
+collect_fresh_data (retries=2)
+  -> validate_fresh_data (min_rows >= 1000, max_missing_share <= 0.05) -> [unsafe: skipped]
+  -> check_drift (Evidently)                                            -> [no_drift: skipped]
+  -> retrain (train.csv + fresh_train -> canary.joblib, сегментный gate и сравнение с прод-моделью на общем fresh_test)
+                                                                        -> [gain < min_gain: rejected]
+  -> run_canary_stage (POST /canary 5%, контроль 5xx и латентности)     -> [ошибки > 5%: rollback & rejected]
+  -> promote_and_reload (@champion + POST /reload)                      -> [promoted]
+```
+
+Каждый запуск добавляет строку JSONL в `reports/retrain_log.jsonl`. В сервисе FastAPI `POST /canary` и детерминированный роутер `pick_model(customer_id)` направляют заданную долю трафика на `@challenger`, а в Grafana добавлены панели сравнения `champion` против `canary` по медиане вероятности, `p95` задержке и `canary_traffic_share`.
+
+Три реальных прогона `python -m src.flows.retrain`:
+- `--no-drift-data --no-canary` -> `OUTCOME=skipped` (`no_drift`);
+- `--min-gain 0.5 --no-canary` -> `OUTCOME=rejected` (`gain=-0.000459 < 0.5000`);
+- `--min-gain 0.0 --no-canary` при пустом `reports/production_metrics.json` -> `OUTCOME=promoted` (`old_roc_auc=0.0 -> new_roc_auc=0.794735`).
 
 ## Релизы и CD (GHCR)
 

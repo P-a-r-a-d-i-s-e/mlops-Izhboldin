@@ -54,19 +54,43 @@ def _extract_signature_from_mlmodel(mlmodel_text: str) -> set[str] | None:
     return {str(col["name"]) for col in inputs_list if "name" in col}
 
 
+def _read_env_canary_share() -> float:
+    try:
+        val = float(os.getenv("CANARY_SHARE", "0"))
+    except ValueError:
+        return 0.0
+    return max(0.0, min(1.0, val))
+
+
 class ModelHolder:
     def __init__(self) -> None:
         self.model: Any = None
         self.version: str = "not-loaded"
         self.source: str = "none"
         self._http_signature_cols: set[str] | None = None
+        self.canary_model: Any = None
+        self.canary_version: str = "not-loaded"
+        self.canary_source: str = "none"
+        self.canary_share: float = _read_env_canary_share()
+        self._canary_share_overridden: bool = False
 
     @property
     def loaded(self) -> bool:
         return self.model is not None
 
+    @property
+    def canary_loaded(self) -> bool:
+        return self.canary_model is not None
+
+    def set_canary_share(self, share: float) -> None:
+        self.canary_share = max(0.0, min(1.0, float(share)))
+        self._canary_share_overridden = True
+
     def load(self) -> None:
         params = load_params()
+        if not self._canary_share_overridden:
+            self.canary_share = _read_env_canary_share()
+        loaded_champion = False
         if params.get("mlflow", {}).get("enabled"):
             uri = self._try_registry(params)
             if uri is not None:
@@ -74,8 +98,68 @@ class ModelHolder:
                     _validate_signature_columns(self._http_signature_cols, params)
                 else:
                     self.check_signature(uri)
-                return
-        self._load_local(params)
+                loaded_champion = True
+        if not loaded_champion:
+            self._load_local(params)
+        self.load_canary(params)
+
+    def load_canary(self, params: dict[str, Any] | None = None) -> bool:
+        params = params or load_params()
+        cfg = params.get("mlflow", {})
+        svc = params.get("service", {})
+        canary_alias = svc.get("canary_alias", "challenger")
+        tracking_uri = os.getenv("MLFLOW_TRACKING_URI", cfg.get("tracking_uri", "http://localhost:5000"))
+
+        if cfg.get("enabled") and _is_tracking_reachable(tracking_uri):
+            name = cfg["registered_model_name"]
+            loaded = self._try_load_alias(tracking_uri, name, canary_alias, params)
+            if loaded is not None:
+                model_obj, label = loaded
+                self.canary_model = model_obj
+                self.canary_version = label
+                self.canary_source = "registry"
+                return True
+
+        canary_path = resolve(os.getenv("CANARY_MODEL_PATH", svc.get("canary_path", "models/canary.joblib")))
+        if canary_path.exists():
+            self.canary_model = joblib.load(canary_path)
+            self.canary_version = f"local:{canary_alias}"
+            self.canary_source = "local"
+            return True
+
+        self.canary_model = None
+        self.canary_version = "not-loaded"
+        self.canary_source = "none"
+        return False
+
+    def _try_load_alias(
+        self,
+        tracking_uri: str,
+        name: str,
+        alias: str,
+        params: dict[str, Any],
+    ) -> tuple[Any, str] | None:
+        uri = f"models:/{name}@{alias}"
+        label = f"registry:{name}@{alias}"
+        try:
+            import mlflow
+            import mlflow.sklearn
+
+            mlflow.set_tracking_uri(tracking_uri)
+            model_obj = mlflow.sklearn.load_model(uri)
+            signature = mlflow.models.get_model_info(uri).signature
+            actual = {col.name for col in signature.inputs.inputs} if signature is not None else None
+            _validate_signature_columns(actual, params)
+            return model_obj, label
+        except ImportError:
+            loaded = self._fetch_http_model(tracking_uri, name, alias=alias, stage=None)
+            if loaded is None:
+                return None
+            model_obj, lbl, sig_cols = loaded
+            _validate_signature_columns(sig_cols, params)
+            return model_obj, lbl
+        except Exception:
+            return None
 
     def _try_registry(self, params: dict[str, Any]) -> str | None:
         cfg = params["mlflow"]
@@ -118,13 +202,13 @@ class ModelHolder:
         log.warning("Модель %s не найдена в MLflow Registry, берём локальный файл", name)
         return None
 
-    def _try_registry_http(
+    def _fetch_http_model(
         self,
         tracking_uri: str,
         name: str,
         alias: str | None,
         stage: str | None,
-    ) -> str | None:
+    ) -> tuple[Any, str, set[str] | None] | None:
         base = tracking_uri.rstrip("/")
         candidates: list[tuple[dict[str, Any], str]] = []
         try:
@@ -172,15 +256,27 @@ class ModelHolder:
                         if mlmodel_resp.status_code == 200
                         else None
                     )
-                    self.model = pickle.loads(pkl_resp.content)
-                    self.version = label
-                    self.source = "registry"
-                    self._http_signature_cols = sig_cols
-                    return "http"
+                    return pickle.loads(pkl_resp.content), label, sig_cols
         except Exception as exc:
             log.warning("MLflow Registry недоступен (%s), берём локальный файл", exc)
             return None
+        return None
 
+    def _try_registry_http(
+        self,
+        tracking_uri: str,
+        name: str,
+        alias: str | None,
+        stage: str | None,
+    ) -> str | None:
+        loaded = self._fetch_http_model(tracking_uri, name, alias, stage)
+        if loaded is not None:
+            model_obj, label, sig_cols = loaded
+            self.model = model_obj
+            self.version = label
+            self.source = "registry"
+            self._http_signature_cols = sig_cols
+            return "http"
         log.warning("Модель %s не найдена в MLflow Registry, берём локальный файл", name)
         return None
 

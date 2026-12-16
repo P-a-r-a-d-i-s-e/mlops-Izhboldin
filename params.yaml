@@ -56,7 +56,15 @@ mlflow:
 service:
   model_stage: Production
   model_alias: champion
+  canary_alias: challenger
   model_path: models/model.joblib
+  canary_path: models/canary.joblib
 
 promote:
   min_delta: 0.005
+
+retrain:
+  min_gain: 0.005
+  min_rows: 1000
+  max_missing_share: 0.05
+  canary_share: 0.05

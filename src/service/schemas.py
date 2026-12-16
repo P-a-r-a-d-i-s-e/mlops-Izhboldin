@@ -25,6 +25,9 @@ EXAMPLE_CUSTOMER = {
 class Customer(BaseModel):
     model_config = ConfigDict(json_schema_extra={"example": EXAMPLE_CUSTOMER})
 
+    customer_id: Optional[str] = Field(
+        None, description="ID клиента для стабильной канареечной маршрутизации"
+    )
     tenure_months: int = Field(..., ge=0, le=200, description="Стаж клиента в месяцах")
     monthly_charges: float = Field(..., ge=0, le=1000, description="Ежемесячный платёж")
     total_charges: Optional[float] = Field(None, ge=0, description="Общая сумма начислений")
@@ -48,6 +51,7 @@ class Prediction(BaseModel):
     churn: int
     threshold: float
     model_version: str
+    model_variant: str = "champion"
 
 
 class BatchPrediction(BaseModel):
@@ -59,6 +63,9 @@ class HealthResponse(BaseModel):
     status: str
     model_loaded: bool
     model_version: str
+    canary_loaded: bool = False
+    canary_share: float = 0.0
+    canary_version: str = "not-loaded"
 
 
 class ReadyResponse(BaseModel):
@@ -72,6 +79,16 @@ class ReloadResponse(BaseModel):
     model_version: str
 
 
+class CanaryConfigRequest(BaseModel):
+    share: float = Field(..., ge=0.0, le=1.0, description="Доля трафика для канареечной модели (0..1)")
+
+
+class CanaryConfigResponse(BaseModel):
+    canary_share: float
+    canary_loaded: bool
+    canary_version: str
+
+
 class FeatureContribution(BaseModel):
     feature: str
     contribution: float
@@ -83,6 +100,7 @@ class Explanation(BaseModel):
     method: Literal["linear_contribution", "global_importance"]
     top_features: list[FeatureContribution]
     model_version: str
+    model_variant: str = "champion"
 
 
 class ModelInfoResponse(BaseModel):
