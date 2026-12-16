@@ -171,7 +171,7 @@ def test_model_info_returns_service_and_model_metadata(client, monkeypatch):
     resp = client.get("/model/info")
     assert resp.status_code == 200
     assert resp.json() == {
-        "service_version": "1.1.0",
+        "service_version": "1.2.0",
         "source": "registry",
         "name": "churn-classifier",
         "alias": "champion",
@@ -180,7 +180,7 @@ def test_model_info_returns_service_and_model_metadata(client, monkeypatch):
         "run_id": "run123",
         "git_sha": "abc1234",
     }
-    assert app_module.app.version == "1.1.0"
+    assert app_module.app.version == "1.2.0"
 
 
 def test_model_info_local_fallback(client, monkeypatch):
@@ -188,7 +188,7 @@ def test_model_info_local_fallback(client, monkeypatch):
     resp = client.get("/model/info")
     assert resp.status_code == 200
     body = resp.json()
-    assert body["service_version"] == "1.1.0"
+    assert body["service_version"] == "1.2.0"
     assert body["name"] == "churn-classifier"
     assert body["alias"] == "champion"
     assert body["version"] == "test:fixture"

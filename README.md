@@ -110,7 +110,7 @@ python scripts/leaderboard.py
 Запуск опубликованного сервиса одной командой (без клонирования и Python):
 
 ```bash
-docker run --rm -p 8000:8000 ghcr.io/p-a-r-a-d-i-s-e/mlops-izhboldin:1.1.0
+docker run --rm -p 8000:8000 ghcr.io/p-a-r-a-d-i-s-e/mlops-izhboldin:1.2.0
 ```
 
 Локальная разработка:
