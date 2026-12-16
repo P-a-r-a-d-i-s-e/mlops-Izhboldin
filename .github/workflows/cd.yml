@@ -5,7 +5,7 @@ on:
     tags: ["v*"]
 
 permissions:
-  contents: write
+  contents: read
   packages: write
 
 jobs:
@@ -97,6 +97,8 @@ jobs:
           image: ${{ steps.pick.outputs.image }}
           format: spdx-json
           output-file: sbom.spdx.json
+          upload-artifact: false
+          upload-release-assets: false
 
       - name: Приложить SBOM к запуску
         uses: actions/upload-artifact@v6
