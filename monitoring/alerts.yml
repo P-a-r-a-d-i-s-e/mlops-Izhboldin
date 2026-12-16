@@ -1,0 +1,56 @@
+groups:
+  - name: churn-service
+    rules:
+      - alert: ServiceDown
+        expr: up{job="churn-api"} == 0
+        for: 30s
+        labels:
+          severity: critical
+        annotations:
+          summary: "Сервис churn-api недоступен для Prometheus"
+          action: "Проверить статус контейнера (docker compose ps) и логи api (docker compose logs --tail=100 api), при необходимости перезапустить сервис"
+
+      - alert: ModelNotLoaded
+        expr: model_loaded == 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Процесс жив, но модель не загружена"
+          action: "Проверить доступность MLflow Registry и наличие models/model.joblib, затем вызвать POST /reload"
+
+      - alert: HighLatencyP95
+        expr: histogram_quantile(0.95, sum(rate(prediction_latency_seconds_bucket[5m])) by (le)) > 0.5
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "p95 latency превысил 500 мс"
+          action: "Проверить размер батчей, загрузку CPU контейнера api (docker stats) и время ответа MLflow при /reload"
+
+      - alert: HighErrorRate
+        expr: |
+          (
+            sum(rate(prediction_requests_total{status="error"}[5m]))
+            / clamp_min(sum(rate(prediction_requests_total[5m])), 0.001)
+          ) > 0.05
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Доля ошибок инференса превысила 5 % за 5 минут"
+          action: "Проверить /health и логи api (docker compose logs api), убедиться что модель загружена и контракт не сломан"
+
+      - alert: ErrorBudgetBurningFast
+        expr: |
+          (1 - (
+            sum(rate(prediction_latency_seconds_bucket{le="0.3"}[1h]))
+            / sum(rate(prediction_latency_seconds_count[1h]))
+          )) > 0.01 * 14
+          and sum(rate(prediction_latency_seconds_count[1h])) > 0
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Бюджет ошибок SLO расходуется в 14 раз быстрее нормы"
+          action: "При таком темпе месячный бюджет (1% запросов > 300 мс) кончится за двое суток. Проверить дашборд Latency и профилировать нагрузку"

@@ -184,3 +184,38 @@ def test_model_info_local_fallback(client, monkeypatch):
     assert body["name"] == "churn-classifier"
     assert body["alias"] == "champion"
     assert body["version"] == "test:fixture"
+
+
+def test_metrics_endpoint_exposes_and_updates_prometheus_metrics(client, monkeypatch, trained_pipeline):
+    from src.service import app as app_module
+
+    before_ok = app_module.REQUESTS.labels("predict", "ok")._value.get()
+    before_err = app_module.REQUESTS.labels("predict", "error")._value.get()
+
+    assert client.post("/predict", json=VALID).status_code == 200
+    after_ok = app_module.REQUESTS.labels("predict", "ok")._value.get()
+    assert after_ok == before_ok + 1
+
+    saved_model = app_module.holder.model
+    try:
+        app_module.holder.model = None
+        assert client.post("/predict", json=VALID).status_code == 503
+        after_err = app_module.REQUESTS.labels("predict", "error")._value.get()
+        assert after_err == before_err + 1
+    finally:
+        app_module.holder.model = saved_model
+
+    monkeypatch.setattr(
+        app_module.holder, "load", lambda: setattr(app_module.holder, "model", trained_pipeline)
+    )
+    assert client.post("/reload").status_code == 200
+    assert app_module.MODEL_LOADED._value.get() == 1.0
+
+    resp = client.get("/metrics")
+    assert resp.status_code == 200
+    assert "text/plain" in resp.headers.get("content-type", "")
+    text = resp.text
+    assert "prediction_requests_total" in text
+    assert "prediction_latency_seconds_bucket" in text
+    assert "prediction_probability_bucket" in text
+    assert "model_loaded" in text

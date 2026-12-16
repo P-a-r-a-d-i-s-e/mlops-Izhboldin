@@ -19,10 +19,11 @@
 - Автогенерация таблицы лидеров из MLflow (`scripts/leaderboard.py`, `reports/LEADERBOARD.md`) и управление версиями в Model Registry (`src/service/model_loader.py`, `scripts/promote.py`, `docs/model-promotion.md`).
 - Автоматическое тестирование ML-пайплайна и API (`tests/`): проверки схемы и воспроизводимости данных, препроцессинга, поведенческих свойств, метаморфных инвариантов, скорости инференса и контракта FastAPI (`pytest`).
 - Автоматический CI на GitHub Actions (`.github/workflows/ci.yml`): параллельные job `quality` (формат, линтер, `pytest` с покрытием), `pipeline` (воспроизведение на `--n 4000`, quality gate, публикация отчёта и комментария с метриками и дельтой в PR) и `docker` (сборка образа и проверка `whoami == appuser`).
-- Инференс-сервис на FastAPI (`src/service/app.py`, `src/service/schemas.py`): загрузка модели в `lifespan`, `/health`, `/ready`, `/model/info`, `/predict`, `/predict/batch`, `/explain`, `/reload`, строгая Pydantic-валидация и сквозной `X-Request-ID`.
+- Инференс-сервис на FastAPI (`src/service/app.py`, `src/service/schemas.py`): загрузка модели в `lifespan`, `/health`, `/ready`, `/model/info`, `/metrics`, `/predict`, `/predict/batch`, `/explain`, `/reload`, строгая Pydantic-валидация и сквозной `X-Request-ID`.
 - Контейнеризация (`docker/Dockerfile`, `.dockerignore`, `docker/requirements-service.txt`): multi-stage сборка на базе `python:3.11-slim@sha256:...`, запуск от `appuser`, `HEALTHCHECK` и разделение runtime-зависимостей от библиотек обучения.
-- Локальный прод-стенд (`docker/docker-compose.yml`, `docker/Dockerfile.mlflow`): `api` + `mlflow` + `postgres` + `minio` + авто-инициализация бакета `minio-init`, healthchecks, лимиты памяти и вынос секретов в `.env`.
-- CD и публикация релизов (`.github/workflows/cd.yml`): сборка по тегу `v*`, обучение модели, гейт размера `< 500 МБ`, smoke-проверка `/health` и `/predict`, генерация `SBOM` (`sbom.spdx.json`) и публикация в GHCR.
+- Локальный прод-стенд (`docker/docker-compose.yml`, `docker/Dockerfile.mlflow`): `api` + `mlflow` + `postgres` + `minio` (`minio-init`) + `prometheus` + `grafana`, healthchecks, лимиты памяти и вынос секретов в `.env`.
+- Наблюдаемость и SLO (`monitoring/`, `docs/slo.md`, `docs/runbook.md`): метрики Prometheus (`/metrics`), 4 правила оповещений (`ModelNotLoaded`, `HighLatencyP95`, `HighErrorRate`, `ErrorBudgetBurningFast`), авто-провижининг дашборда Grafana (6 панелей) и инструкции дежурного.
+- CD и публикация релизов (`.github/workflows/cd.yml`): сборка по тегу `v*`, обучение модели, гейт размера `< 500 МБ`, smoke-проверка `/health`, `/predict` и `/model/info`, генерация `SBOM` (`sbom.spdx.json`) и публикация в GHCR.
 - Защита репозитория: `.gitignore`, `.env.example`, `pre-commit` (`ruff`, проверка YAML и больших файлов).
 
 ## Выбор модели
@@ -109,15 +110,15 @@ pytest --cov=src --cov-report=term-missing
 
 ## Тестирование и покрытие
 
-Набор из 43 тестов (`tests/test_smoke.py`, `tests/test_data.py`, `tests/test_features.py`, `tests/test_model.py`, `tests/test_api.py`, `tests/test_model_loader.py`) проверяет:
+Набор из 44 тестов (`tests/test_smoke.py`, `tests/test_data.py`, `tests/test_features.py`, `tests/test_model.py`, `tests/test_api.py`, `tests/test_model_loader.py`) проверяет:
 
 - целостность схемы, диапазоны признаков, отсутствие дубликатов `customer_id`, заполнение `total_charges`, детерминированность генерации и стратифицированного разбиения, валидаторы `CHECKS`;
 - устойчивость препроцессинга к неизвестным категориям, перестановке колонок, одной строке с пропусками и отсутствие утечки `churn` и `customer_id` в признаки;
 - поведенческие свойства модели (рост обращений в поддержку повышает риск оттока; более длинный контракт и больший стаж `tenure_months` снижают риск оттока), порог качества `ROC-AUC > 0.70`, детерминизм переобучения и независимость предсказания от соседей по батчу;
 - два метаморфных теста (дублирование строки и добавление лишней неизвестной колонки не меняют ответ) и тест производительности инференса (`1000` строк быстрее `1.0` с, маркер `@pytest.mark.slow`);
-- контракт FastAPI через `TestClient`: `/health`, `/ready`, `/model/info`, `/predict`, `/predict/batch`, `/explain`, `/reload`, коды `422` и `503`, передачу `X-Request-ID`, а также загрузчик моделей (`ModelHolder`) по HTTP REST и проверку сигнатуры.
+- контракт FastAPI через `TestClient`: `/health`, `/ready`, `/model/info`, `/metrics` (счётчики/гистограммы/gauge Prometheus), `/predict`, `/predict/batch`, `/explain`, `/reload`, коды `422` и `503`, передачу `X-Request-ID`, а также загрузчик моделей (`ModelHolder`) по HTTP REST и проверку сигнатуры.
 
-Текущее покрытие кода по `pytest --cov=src --cov-report=term-missing` составляет **57 %** (`src/features.py` — 100 %, `src/logging_setup.py` — 100 %, `src/config.py` — 100 %, `src/service/schemas.py` — 100 %, `src/service/app.py` — 91 %, `src/service/model_loader.py` — 56 %).
+Текущее покрытие кода по `pytest --cov=src --cov-report=term-missing` составляет **59 %** (`src/features.py` — 100 %, `src/logging_setup.py` — 100 %, `src/config.py` — 100 %, `src/service/schemas.py` — 100 %, `src/service/app.py` — 92 %, `src/service/model_loader.py` — 56 %).
 
 Почему нет смысла доводить покрытие до 100 %:
 
@@ -164,6 +165,7 @@ make serve
 | `GET /health` | Статус процесса (`ok` / `degraded`), `model_loaded`, `model_version` | `200` |
 | `GET /ready` | Готовность принимать инференс-трафик | `200`, `503` (модель не загружена) |
 | `GET /model/info` | Версия сервиса (`service_version`) и метаданные загруженной модели (`source`, `name`, `alias`, `version`, `run_id`, `git_sha`) | `200`, `503` |
+| `GET /metrics` | Метрики сервиса в формате Prometheus (`prediction_requests_total`, `prediction_latency_seconds`, `prediction_probability`, `model_loaded`) | `200` |
 | `POST /predict` | Предсказание для одного клиента (`Customer`) | `200`, `422`, `503` |
 | `POST /predict/batch` | Батч-предсказание для списка `items` (`1..1000` клиентов) | `200`, `422`, `503` |
 | `POST /explain` | Предсказание и топ-5 вкладов признаков (`linear_contribution` или `global_importance`) | `200`, `422`, `503` |
@@ -264,6 +266,10 @@ make down        # остановка контейнеров (тома pgdata и
 ```mermaid
 flowchart LR
     Client["Клиент / curl :8000"] --> API["api (FastAPI, :8000)\n384M RAM | 1.0 CPU"]
+    Prom["prometheus (:9090)\n256M RAM | 0.5 CPU"] -- "scrape /metrics (10s)" --> API
+    Prom --- PromVol[("volume: promdata")]
+    Graf["grafana (:3000)\n256M RAM | 0.5 CPU"] -- "PromQL" --> Prom
+    Graf --- GrafVol[("volume: grafanadata")]
     API -- "REST HTTP (http://mlflow:5000)" --> MLflow["mlflow (Tracking & Registry, :5000)\n512M RAM | 0.5 CPU"]
     API -. "fallback (../models:/app/models:ro)" .-> LocalModel[("models/model.joblib")]
     MLflow -- "postgresql://postgres:5432" --> PG["postgres:16-alpine\n256M RAM | 0.5 CPU"]
@@ -277,12 +283,48 @@ flowchart LR
 
 - `minio-init` (`bitnamilegacy/minio-client:latest`) дожидается `service_healthy` от `minio`, автоматически создаёт бакет `mlflow` и завершается со статусом `exited (0)` — после `docker compose down -v && docker compose up -d` ручных действий не требуется.
 - `postgres` и `minio` имеют `healthcheck` (`pg_isready` и `mc ready local`), а `mlflow` стартует только после `service_healthy` обоих хранилищ и `service_completed_successfully` у `minio-init`.
-- Все контейнеры ограничены по памяти (`api`: 384 МБ, `mlflow --workers 1`: 512 МБ, `postgres`: 256 МБ, `minio`: 256 МБ, `minio-init`: 128 МБ), что исключает каскадный OOM при утечке памяти в одном сервисе и позволяет стенду свободно работать на ноутбуках с 8 ГБ ОЗУ.
+- Все контейнеры ограничены по памяти (`api`: 384 МБ, `mlflow --workers 1`: 512 МБ, `postgres`: 256 МБ, `minio`: 256 МБ, `prometheus`: 256 МБ с retention `2d`, `grafana`: 256 МБ, `minio-init`: 128 МБ), что исключает каскадный OOM и позволяет стенду стабильно работать на ноутбуках с 8 ГБ ОЗУ.
 - Контейнер `api` не включает тяжёлый `mlflow` SDK (образ остаётся 165 МБ) и при наличии `http://mlflow:5000` забирает `@champion` / `Production` через REST API и `httpx` с проверкой сигнатуры.
 
 ### Отказоустойчивость при падении MLflow
 
 При остановке трекинг-сервера (`docker compose -f docker/docker-compose.yml stop mlflow`) сервис `api` не падает: быстрая TCP/DNS-проверка (`_is_tracking_reachable`) фиксирует недоступность `http://mlflow:5000`, пишет `WARNING` в лог и загружает локальный `/app/models/model.joblib` — эндпоинт `/predict` продолжает отвечать `200 OK` с версией `local:logreg:...`.
+
+## Мониторинг, алерты и SLO
+
+### Метрики и дашборд Grafana
+
+Сервис отдаёт метрики в формате Prometheus на `GET /metrics`:
+
+- `prediction_requests_total{endpoint, status}` (`Counter`): число запросов по эндпоинтам и статусам (`ok` / `error`).
+- `prediction_latency_seconds{endpoint}` (`Histogram`): время обработки запроса с учётом упавших запросов (`try ... finally`).
+- `prediction_probability` (`Histogram`): распределение предсказанных вероятностей оттока (ранний индикатор сдвига предсказаний).
+- `model_loaded` (`Gauge`): `1`, если модель загружена, иначе `0`.
+
+В стенде (`make up`) поднимаются Prometheus (`http://localhost:9090`, конфиг `monitoring/prometheus.yml`) и Grafana (`http://localhost:3000`, авто-провижининг datasource + дашборд `monitoring/grafana/dashboards/churn-service.json` из 6 панелей: `model_loaded`, остаток бюджета ошибок SLO, RPS по эндпоинтам, доля ошибок, latency `p50`/`p95`/`p99`, медиана вероятности).
+
+### Нагрузочный эксперимент (`/predict` против `/predict/batch`)
+
+По замерам на `500` объектах (`reports/LOAD_TEST.md`, график `reports/load_test_latency.png`):
+
+- `500` одиночных `POST /predict`: **`11.623 с`** (`43.0 obj/s`, `p50 = 21.66 мс`, `p95 = 32.45 мс`, `p99 = 40.96 мс`).
+- `5` батчей по `100` через `POST /predict/batch`: **`0.131 с`** (`3810.4 obj/s`, `p50 = 26.43 мс`, `p95 = 30.82 мс`, `p99 = 31.66 мс`) — ускорение в **88.6 раза**.
+
+Один вызов батча на 100 записей занимает почти столько же времени, сколько 1 одиночный запрос, так как ~20 мс уходит на HTTP/JSON/Pydantic/DataFrame накладные расходы, а векторизованный расчёт по матрице выполняется за единицы миллисекунд.
+
+### Алерты, SLO и runbook
+
+В `monitoring/alerts.yml` настроены 5 правил (у каждого заданы `for` и инструкция `action`, подробный регламент — в `docs/runbook.md`):
+
+- `ServiceDown` (`critical`, `for: 30s`): `up{job="churn-api"} == 0` (контейнер `api` остановлен или недоступен).
+- `ModelNotLoaded` (`critical`, `for: 1m`): `model_loaded == 0` (процесс жив, но модель не загружена).
+- `HighLatencyP95` (`warning`, `for: 5m`): `p95 > 500 мс`.
+- `HighErrorRate` (`critical`, `for: 1m`): доля ошибок > **5 %** за 5 минут. Порог `5 %` выбран как баланс: `1 %` при низком ночном трафике срабатывает ложно от одиночных сбоев или рестарта, а `20 %` реагирует слишком поздно, когда пятая часть пользователей уже не получает прогнозы.
+- `ErrorBudgetBurningFast` (`warning`, `for: 15m`): скорость расхода бюджета ошибок SLO превышает норму в 14 раз.
+
+SLO (`docs/slo.md`): **99 % запросов к инференсу обрабатываются быстрее 300 мс за календарный месяц** (бюджет ошибок — 1 %).
+
+**Почему `model_loaded == 0` — `critical`, а `p95 > 500ms` — `warning` (и роль колл-центра):** когда модель не загружена, сервис полностью неработоспособен и отдаёт `503` на каждый запрос (полный простой бизнес-функции). При `p95 > 500ms` прогнозы продолжают приходить с деградацией скорости. Однако если сервис вызывается оператором колл-центра вживую во время диалога с клиентом, пауза свыше ~300–500 мс срывает разговор и вызывает таймауты CRM, поэтому для онлайн-сценария целевой порог держат на уровне `300 мс` (SLO) и при затяжном превышении эскалируют задержку до `critical` / заморозки релизов.
 
 ## Релизы и CD (GHCR)
 

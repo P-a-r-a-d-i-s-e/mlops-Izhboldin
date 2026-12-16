@@ -6,7 +6,8 @@ from contextlib import asynccontextmanager
 
 import numpy as np
 import pandas as pd
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import FastAPI, HTTPException, Request, Response
+from prometheus_client import CONTENT_TYPE_LATEST, Counter, Gauge, Histogram, generate_latest
 
 from src.config import feature_columns, load_params
 from src.logging_setup import reset_request_id, set_request_id, setup_logging
@@ -26,15 +27,36 @@ from src.service.schemas import (
 
 log = setup_logging()
 
+REQUESTS = Counter(
+    "prediction_requests_total",
+    "Число запросов предсказания",
+    ["endpoint", "status"],
+)
+LATENCY = Histogram(
+    "prediction_latency_seconds",
+    "Время обработки запроса",
+    ["endpoint"],
+    buckets=(0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5),
+)
+PROBA = Histogram(
+    "prediction_probability",
+    "Распределение предсказанных вероятностей",
+    buckets=[i / 10 for i in range(11)],
+)
+MODEL_LOADED = Gauge("model_loaded", "1 — модель загружена, 0 — нет")
+
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     try:
         holder.load()
+        MODEL_LOADED.set(1 if holder.loaded else 0)
         log.info("модель загружена: version=%s source=%s", holder.version, holder.source)
     except Exception as exc:
+        MODEL_LOADED.set(0)
         log.error("не удалось загрузить модель: %s", exc)
     yield
+    MODEL_LOADED.set(0)
 
 
 app = FastAPI(
@@ -103,12 +125,20 @@ def model_info() -> ModelInfoResponse:
     return ModelInfoResponse(service_version=app.version, **details)
 
 
+@app.get("/metrics", tags=["service"])
+def metrics() -> Response:
+    """Метрики сервиса в формате Prometheus."""
+    return Response(content=generate_latest(), media_type=CONTENT_TYPE_LATEST)
+
+
 @app.post("/reload", response_model=ReloadResponse, tags=["service"])
 def reload_model() -> ReloadResponse:
     """Перезагрузить модель без рестарта процесса."""
     try:
         holder.load()
+        MODEL_LOADED.set(1 if holder.loaded else 0)
     except Exception as exc:
+        MODEL_LOADED.set(1 if holder.loaded else 0)
         log.error("ошибка перезагрузки модели: %s", exc)
         raise HTTPException(status_code=503, detail=f"Не удалось перезагрузить модель: {exc}") from exc
     log.info("модель перезагружена: version=%s source=%s", holder.version, holder.source)
@@ -117,73 +147,102 @@ def reload_model() -> ReloadResponse:
 
 @app.post("/predict", response_model=Prediction, tags=["inference"])
 def predict(customer: Customer) -> Prediction:
-    if not holder.loaded:
-        raise HTTPException(status_code=503, detail="Модель не загружена")
-    params = load_params()
-    threshold = float(params["evaluate"]["threshold"])
-    df = _to_dataframe([customer], feature_columns(params))
-    proba = float(holder.model.predict_proba(df)[0, 1])
-    return Prediction(
-        churn_probability=round(proba, 6),
-        churn=int(proba >= threshold),
-        threshold=threshold,
-        model_version=holder.version,
-    )
+    start = time.perf_counter()
+    try:
+        if not holder.loaded:
+            raise HTTPException(status_code=503, detail="Модель не загружена")
+        params = load_params()
+        threshold = float(params["evaluate"]["threshold"])
+        df = _to_dataframe([customer], feature_columns(params))
+        proba = float(holder.model.predict_proba(df)[0, 1])
+        result = Prediction(
+            churn_probability=round(proba, 6),
+            churn=int(proba >= threshold),
+            threshold=threshold,
+            model_version=holder.version,
+        )
+        PROBA.observe(proba)
+        REQUESTS.labels("predict", "ok").inc()
+        return result
+    except Exception:
+        REQUESTS.labels("predict", "error").inc()
+        raise
+    finally:
+        LATENCY.labels("predict").observe(time.perf_counter() - start)
 
 
 @app.post("/predict/batch", response_model=BatchPrediction, tags=["inference"])
 def predict_batch(batch: BatchRequest) -> BatchPrediction:
-    if not holder.loaded:
-        raise HTTPException(status_code=503, detail="Модель не загружена")
-    params = load_params()
-    threshold = float(params["evaluate"]["threshold"])
-    df = _to_dataframe(batch.items, feature_columns(params))
-    probas = holder.model.predict_proba(df)[:, 1]
-    predictions = [
-        Prediction(
-            churn_probability=round(float(p), 6),
-            churn=int(p >= threshold),
-            threshold=threshold,
-            model_version=holder.version,
-        )
-        for p in probas
-    ]
-    return BatchPrediction(predictions=predictions, count=len(predictions))
+    start = time.perf_counter()
+    try:
+        if not holder.loaded:
+            raise HTTPException(status_code=503, detail="Модель не загружена")
+        params = load_params()
+        threshold = float(params["evaluate"]["threshold"])
+        df = _to_dataframe(batch.items, feature_columns(params))
+        probas = holder.model.predict_proba(df)[:, 1]
+        predictions = [
+            Prediction(
+                churn_probability=round(float(p), 6),
+                churn=int(p >= threshold),
+                threshold=threshold,
+                model_version=holder.version,
+            )
+            for p in probas
+        ]
+        for p in probas:
+            PROBA.observe(float(p))
+        REQUESTS.labels("predict_batch", "ok").inc()
+        return BatchPrediction(predictions=predictions, count=len(predictions))
+    except Exception:
+        REQUESTS.labels("predict_batch", "error").inc()
+        raise
+    finally:
+        LATENCY.labels("predict_batch").observe(time.perf_counter() - start)
 
 
 @app.post("/explain", response_model=Explanation, tags=["inference"])
 def explain(customer: Customer) -> Explanation:
     """Вклад каждого признака в предсказание."""
-    if not holder.loaded:
-        raise HTTPException(status_code=503, detail="Модель не загружена")
-    params = load_params()
-    threshold = float(params["evaluate"]["threshold"])
-    df = _to_dataframe([customer], feature_columns(params))
-    proba = float(holder.model.predict_proba(df)[0, 1])
+    start = time.perf_counter()
+    try:
+        if not holder.loaded:
+            raise HTTPException(status_code=503, detail="Модель не загружена")
+        params = load_params()
+        threshold = float(params["evaluate"]["threshold"])
+        df = _to_dataframe([customer], feature_columns(params))
+        proba = float(holder.model.predict_proba(df)[0, 1])
 
-    pre = holder.model.named_steps["preprocess"]
-    est = holder.model.named_steps["model"]
-    transformed = pre.transform(df)
-    feature_names = [name.split("__", 1)[-1] for name in pre.get_feature_names_out()]
+        pre = holder.model.named_steps["preprocess"]
+        est = holder.model.named_steps["model"]
+        transformed = pre.transform(df)
+        feature_names = [name.split("__", 1)[-1] for name in pre.get_feature_names_out()]
 
-    if hasattr(est, "coef_"):
-        raw_values = np.asarray(est.coef_[0], dtype=float) * np.asarray(transformed[0], dtype=float)
-        method = "linear_contribution"
-    elif hasattr(est, "feature_importances_"):
-        raw_values = np.asarray(est.feature_importances_, dtype=float)
-        method = "global_importance"
-    else:
-        raise HTTPException(status_code=500, detail="Модель не поддерживает объяснение признаков")
+        if hasattr(est, "coef_"):
+            raw_values = np.asarray(est.coef_[0], dtype=float) * np.asarray(transformed[0], dtype=float)
+            method = "linear_contribution"
+        elif hasattr(est, "feature_importances_"):
+            raw_values = np.asarray(est.feature_importances_, dtype=float)
+            method = "global_importance"
+        else:
+            raise HTTPException(status_code=500, detail="Модель не поддерживает объяснение признаков")
 
-    top_idx = np.argsort(np.abs(raw_values))[::-1][:5]
-    top_features = [
-        FeatureContribution(feature=feature_names[i], contribution=round(float(raw_values[i]), 6))
-        for i in top_idx
-    ]
-    return Explanation(
-        churn_probability=round(proba, 6),
-        churn=int(proba >= threshold),
-        method=method,
-        top_features=top_features,
-        model_version=holder.version,
-    )
+        top_idx = np.argsort(np.abs(raw_values))[::-1][:5]
+        top_features = [
+            FeatureContribution(feature=feature_names[i], contribution=round(float(raw_values[i]), 6))
+            for i in top_idx
+        ]
+        PROBA.observe(proba)
+        REQUESTS.labels("explain", "ok").inc()
+        return Explanation(
+            churn_probability=round(proba, 6),
+            churn=int(proba >= threshold),
+            method=method,
+            top_features=top_features,
+            model_version=holder.version,
+        )
+    except Exception:
+        REQUESTS.labels("explain", "error").inc()
+        raise
+    finally:
+        LATENCY.labels("explain").observe(time.perf_counter() - start)
