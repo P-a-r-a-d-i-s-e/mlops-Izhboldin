@@ -8,6 +8,29 @@
 
 По характеристикам клиента (срок обслуживания, тариф, сумма начислений, тип контракта, способ оплаты, обращения в поддержку и др.) предсказать вероятность его ухода (`churn`) и обеспечить полный MLOps-цикл: воспроизводимую подготовку данных, сравнение моделей через конфиг, версионирование данных и пайплайна в DVC, трекинг экспериментов в MLflow, тестирование, CI/CD, инференс-сервис и мониторинг.
 
+## Архитектура
+
+- **Данные и артефакты (`DVC` + `MinIO`):** сырые/обработанные выборки и `models/model.joblib` версионируются через `dvc.yaml` и `dvc.lock` в S3-совместимом хранилище `MinIO`.
+- **Эксперименты и реестр (`MLflow` + `PostgreSQL`):** обучение (`src/train.py`) логирует параметры, метрики, графики, `git_sha` и `data_md5`; алиас `@champion` управляет продовой моделью.
+- **Инференс (`FastAPI`, `:8000`):** тонкий контейнер (165 МБ) забирает `@champion` (и `@challenger` для канарейки) по REST API с фолбэком на локальный `models/model.joblib`.
+- **Наблюдаемость и автопереобучение (`Prometheus`, `Grafana`, `Evidently`, `Prefect 2`):** сбор метрик `/metrics`, 6 алертов, отчёт о дрейфе и ночной flow `src/flows/retrain.py` с канареечным выкатом.
+
+```mermaid
+flowchart LR
+    Client["Клиент / curl :8000"] --> API["api (FastAPI, :8000)\n384M RAM | 1.0 CPU"]
+    Prom["prometheus (:9090)\n256M RAM | 0.5 CPU"] -- "scrape /metrics (10s)" --> API
+    Prom --- PromVol[("volume: promdata")]
+    Graf["grafana (:3000)\n256M RAM | 0.5 CPU"] -- "PromQL" --> Prom
+    Graf --- GrafVol[("volume: grafanadata")]
+    API -- "REST HTTP (http://mlflow:5000)" --> MLflow["mlflow (Tracking & Registry, :5000)\n512M RAM | 0.5 CPU"]
+    API -. "fallback (../models:/app/models:ro)" .-> LocalModel[("models/model.joblib")]
+    MLflow -- "postgresql://postgres:5432" --> PG["postgres:16-alpine\n256M RAM | 0.5 CPU"]
+    PG --- PGVol[("volume: pgdata")]
+    MLflow -- "S3 (http://minio:9000)" --> MinIO["minio (:9000 API, :9001 UI)\n256M RAM | 0.5 CPU"]
+    MinIO --- MinIOVol[("volume: miniodata")]
+    Init["minio-init (one-shot mc mb)\n128M RAM"] -- "создаёт s3://mlflow" --> MinIO
+```
+
 ## Что уже реализовано
 
 - Генерация синтетического датасета (`src/data/generate.py`) с фиксированным `seed` и поддержкой режима дрейфа.
@@ -99,14 +122,25 @@ pip install -r requirements.txt -r requirements-dev.txt
 pre-commit install
 ```
 
-Проверка окружения, пайплайна и качества:
+Проверка с чистого клона (чек-лист защиты):
+
+```bash
+git clone https://github.com/P-a-r-a-d-i-s-e/mlops-Izhboldin.git check && cd check
+dvc pull
+docker compose -f docker/docker-compose.yml up -d
+curl -s localhost:8000/health
+curl -s -X POST localhost:8000/predict -H "Content-Type: application/json" -d @examples/request.json
+pytest -q
+docker compose -f docker/docker-compose.yml down -v
+```
+
+Локальная проверка окружения, пайплайна и качества:
 
 ```bash
 python -m src.smoke_check
 dvc repro
 dvc metrics show
-ruff check src tests scripts
-pytest
+ruff format --check src tests scripts && ruff check src tests scripts
 pytest --cov=src --cov-report=term-missing
 ```
 
@@ -264,25 +298,7 @@ make up          # docker compose -f docker/docker-compose.yml up -d --build
 make down        # остановка контейнеров (тома pgdata и miniodata сохраняются)
 ```
 
-Секреты и пароли задаются через `.env` (шаблон — `.env.example`, сам `.env` в `.gitignore`); при отсутствии `.env` на чистом клоне срабатывают безопасные значения по умолчанию (`mlflow` / `minioadmin`).
-
-### Архитектура стенда
-
-```mermaid
-flowchart LR
-    Client["Клиент / curl :8000"] --> API["api (FastAPI, :8000)\n384M RAM | 1.0 CPU"]
-    Prom["prometheus (:9090)\n256M RAM | 0.5 CPU"] -- "scrape /metrics (10s)" --> API
-    Prom --- PromVol[("volume: promdata")]
-    Graf["grafana (:3000)\n256M RAM | 0.5 CPU"] -- "PromQL" --> Prom
-    Graf --- GrafVol[("volume: grafanadata")]
-    API -- "REST HTTP (http://mlflow:5000)" --> MLflow["mlflow (Tracking & Registry, :5000)\n512M RAM | 0.5 CPU"]
-    API -. "fallback (../models:/app/models:ro)" .-> LocalModel[("models/model.joblib")]
-    MLflow -- "postgresql://postgres:5432" --> PG["postgres:16-alpine\n256M RAM | 0.5 CPU"]
-    PG --- PGVol[("volume: pgdata")]
-    MLflow -- "S3 (http://minio:9000)" --> MinIO["minio (:9000 API, :9001 UI)\n256M RAM | 0.5 CPU"]
-    MinIO --- MinIOVol[("volume: miniodata")]
-    Init["minio-init (one-shot mc mb)\n128M RAM"] -- "создаёт s3://mlflow" --> MinIO
-```
+Секреты и пароли задаются через `.env` (шаблон — `.env.example`, сам `.env` в `.gitignore`); при отсутствии `.env` на чистом клоне срабатывают безопасные значения по умолчанию (`mlflow` / `minioadmin`). Архитектурная схема стенда приведена в разделе [`Архитектура`](#архитектура).
 
 ### Лимиты ресурсов и автоматическая инициализация
 
@@ -301,21 +317,24 @@ flowchart LR
 
 Сервис отдаёт метрики в формате Prometheus на `GET /metrics`:
 
-- `prediction_requests_total{endpoint, status}` (`Counter`): число запросов по эндпоинтам и статусам (`ok` / `error`).
-- `prediction_latency_seconds{endpoint}` (`Histogram`): время обработки запроса с учётом упавших запросов (`try ... finally`).
-- `prediction_probability` (`Histogram`): распределение предсказанных вероятностей оттока (ранний индикатор сдвига предсказаний).
-- `model_loaded` (`Gauge`): `1`, если модель загружена, иначе `0`.
+- `prediction_requests_total{endpoint, status, variant}` (`Counter`): число запросов по эндпоинтам, статусам (`ok` / `error`) и вариантам модели (`champion` / `canary`).
+- `prediction_latency_seconds{endpoint, variant}` (`Histogram`): время обработки запроса с учётом упавших запросов (`try ... finally`).
+- `prediction_probability{variant}` (`Histogram`): распределение предсказанных вероятностей оттока для контроля дрейфа и сравнения `champion` vs `canary`.
+- `model_loaded` (`Gauge`): `1`, если основная модель загружена, иначе `0`.
+- `canary_traffic_share` (`Gauge`): текущая доля трафика, направляемая на канареечную модель `@challenger`.
 
-В стенде (`make up`) поднимаются Prometheus (`http://localhost:9090`, конфиг `monitoring/prometheus.yml`) и Grafana (`http://localhost:3000`, авто-провижининг datasource + дашборд `monitoring/grafana/dashboards/churn-service.json` из 6 панелей: `model_loaded`, остаток бюджета ошибок SLO, RPS по эндпоинтам, доля ошибок, latency `p50`/`p95`/`p99`, медиана вероятности).
+В стенде (`make up`) поднимаются Prometheus (`http://localhost:9090`, конфиг `monitoring/prometheus.yml`) и Grafana (`http://localhost:3000`, авто-провижининг datasource + дашборд `monitoring/grafana/dashboards/churn-service.json` из 8 панелей: `model_loaded`, остаток бюджета ошибок SLO, RPS по эндпоинтам, доля ошибок, latency `p50`/`p95`/`p99`, медиана вероятности с разбивкой `{{variant}}`, latency `Canary vs Champion p95` и `canary_traffic_share`).
 
 ### Нагрузочный эксперимент (`/predict` против `/predict/batch`)
 
-По замерам на `500` объектах (`reports/LOAD_TEST.md`, график `reports/load_test_latency.png`):
+По замерам на `500` объектах (`reports/LOAD_TEST.md`):
 
 - `500` одиночных `POST /predict`: **`11.623 с`** (`43.0 obj/s`, `p50 = 21.66 мс`, `p95 = 32.45 мс`, `p99 = 40.96 мс`).
 - `5` батчей по `100` через `POST /predict/batch`: **`0.131 с`** (`3810.4 obj/s`, `p50 = 26.43 мс`, `p95 = 30.82 мс`, `p99 = 31.66 мс`) — ускорение в **88.6 раза**.
 
 Один вызов батча на 100 записей занимает почти столько же времени, сколько 1 одиночный запрос, так как ~20 мс уходит на HTTP/JSON/Pydantic/DataFrame накладные расходы, а векторизованный расчёт по матрице выполняется за единицы миллисекунд.
+
+![Сравнение задержек /predict и /predict/batch](reports/load_test_latency.png)
 
 ### Алерты, SLO и runbook
 
@@ -421,6 +440,14 @@ collect_fresh_data (retries=2)
 Если в продакшене работает образ сервиса `v1.2.0` и модель `v7`, и качество предсказаний деградировало — **откатывается только модель в MLflow Model Registry (`v7` -> `v6`), образ `v1.2.0` не меняется**.
 
 Версия сервиса (`v1.2.0`, код и HTTP-контракт) и версия модели (`v7`, веса и качество) — две независимые оси. Код не ломался, поэтому достаточно вернуть алиас `@champion` (и стадию `Production`) на версию `v6` в MLflow Registry и вызвать `POST /reload` — откат занимает секунды без пересборки и редеплоя контейнера (подробнее в `docs/model-promotion.md`). Образ откатывается только в случае, если деградацию вызвал баг в самом коде сервиса.
+
+## Документация и архитектурные решения (ADR)
+
+- [Карточка модели (`docs/model-card.md`)](docs/model-card.md) — назначение, данные, метрики по сегментам, **ограничения**, **риски** и регламент обслуживания.
+- [ADR-001 (`docs/adr/ADR-001-registry-fallback.md`)](docs/adr/ADR-001-registry-fallback.md) — загрузка модели из MLflow Registry с фолбэком на локальный файл.
+- [ADR-002 (`docs/adr/ADR-002-classification-threshold.md`)](docs/adr/ADR-002-classification-threshold.md) — выбор `logreg` и порога `0.245` по F1/PR-кривой.
+- [ADR-003 (`docs/adr/ADR-003-slim-runtime-image.md`)](docs/adr/ADR-003-slim-runtime-image.md) — разделение runtime-зависимостей (165 МБ образ без ML-SDK) и `--n 4000` в CI.
+- [Паспорт данных (`data/README.md`)](data/README.md), [SLO (`docs/slo.md`)](docs/slo.md), [Runbook дежурного (`docs/runbook.md`)](docs/runbook.md), [Промоут и откат модели (`docs/model-promotion.md`)](docs/model-promotion.md).
 
 ## Правила проекта
 
